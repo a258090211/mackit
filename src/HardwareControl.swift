@@ -1,0 +1,465 @@
+import Cocoa
+import CoreGraphics
+import Foundation
+import IOKit.pwr_mgt
+import ObjectiveC.runtime
+
+struct DisplayEntry: Identifiable, Equatable {
+    let id: CGDirectDisplayID
+    let isBuiltin: Bool
+    let name: String
+    let m1ddcIndex: Int
+    var brightness: Double
+    var usesDDC: Bool
+}
+
+final class HardwareControl {
+    static let shared = HardwareControl()
+
+    private let confDir = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".config/mackit")
+
+    // MARK: - Native IOKit Caffeinate (Allows display sleep!)
+    private var sleepAssertionID: IOPMAssertionID = 0
+    private var isAssertionActive: Bool = false
+    private var caffeinateTimer: Timer?
+    var caffeinateRemainingLabel: String = ""
+    var onCaffeinateChanged: ((Bool) -> Void)?
+
+    var isCaffeinateOn: Bool { isAssertionActive }
+
+    // MARK: - Live Software Dimmer Overlays (Zero flicker!)
+    private var dimmerWindows: [CGDirectDisplayID: NSWindow] = [:]
+    private var dimmerValues: [CGDirectDisplayID: Double] = [:]
+    private var ddcSupportCache: [CGDirectDisplayID: Bool] = [:]
+    private var ddcValues: [CGDirectDisplayID: Double] = [:]
+    private var ddcDebounceWork: [CGDirectDisplayID: DispatchWorkItem] = [:]
+
+    // MARK: - Clean Mode
+    private var cleanWindows: [CleanWindow] = []
+    private var cleanActive: Bool = false
+
+    private init() {
+        try? FileManager.default.createDirectory(at: confDir, withIntermediateDirectories: true)
+    }
+
+    // MARK: - Caffeinate Control
+
+    func toggleCaffeinate() {
+        if isAssertionActive {
+            stopCaffeinate()
+        } else {
+            startCaffeinate(seconds: 0)
+        }
+    }
+
+    func startCaffeinate(seconds: Int) {
+        stopCaffeinate()
+        let reason = "MacKit 防休眠（允许息屏）" as CFString
+        let res = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            reason,
+            &sleepAssertionID
+        )
+        if res == kIOReturnSuccess {
+            isAssertionActive = true
+            if seconds > 0 {
+                let mins = seconds / 60
+                caffeinateRemainingLabel = mins >= 60 ? "\(mins / 60)h" : "\(mins)m"
+                caffeinateTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds), repeats: false) { [weak self] _ in
+                    self?.stopCaffeinate()
+                }
+            } else {
+                caffeinateRemainingLabel = "常驻"
+            }
+            onCaffeinateChanged?(true)
+        }
+    }
+
+    func stopCaffeinate() {
+        caffeinateTimer?.invalidate()
+        caffeinateTimer = nil
+        if isAssertionActive {
+            IOPMAssertionRelease(sleepAssertionID)
+            sleepAssertionID = 0
+            isAssertionActive = false
+            caffeinateRemainingLabel = ""
+            onCaffeinateChanged?(false)
+        }
+    }
+
+    // MARK: - Built-in Display Brightness (DisplayServices)
+
+    private typealias DSGetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias DSSetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+
+    private lazy var dsHandle: UnsafeMutableRawPointer? = dlopen(
+        "/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices",
+        RTLD_NOW
+    )
+
+    func builtinGet(_ display: CGDirectDisplayID) -> Double {
+        guard let handle = dsHandle,
+              let sym = dlsym(handle, "DisplayServicesGetBrightness") else { return 80 }
+        let fn = unsafeBitCast(sym, to: DSGetBrightnessFn.self)
+        var val: Float = 0
+        guard fn(display, &val) == 0 else { return 80 }
+        return Double((val * 100.0).rounded())
+    }
+
+    func builtinSet(_ display: CGDirectDisplayID, percent: Double) {
+        guard let handle = dsHandle,
+              let sym = dlsym(handle, "DisplayServicesSetBrightness") else { return }
+        let fn = unsafeBitCast(sym, to: DSSetBrightnessFn.self)
+        let clamped = max(0, min(100, percent))
+        _ = fn(display, Float(clamped / 100.0))
+    }
+
+    // MARK: - Multi-Display Listing & External Brightness
+
+    func listDisplays() -> [DisplayEntry] {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        var result: [DisplayEntry] = []
+        for (idx, screen) in NSScreen.screens.enumerated() {
+            guard let num = screen.deviceDescription[key] as? NSNumber else { continue }
+            let dispID = CGDirectDisplayID(num.uint32Value)
+            let isBuiltin = CGDisplayIsBuiltin(dispID) != 0
+            let name = screen.localizedName
+            if isBuiltin {
+                result.append(DisplayEntry(
+                    id: dispID,
+                    isBuiltin: true,
+                    name: name,
+                    m1ddcIndex: idx + 1,
+                    brightness: builtinGet(dispID),
+                    usesDDC: false
+                ))
+            } else {
+                let usesDDC = ddcSupportCache[dispID] ?? false
+                let val = usesDDC ? (ddcValues[dispID] ?? 100) : (dimmerValues[dispID] ?? 100)
+                result.append(DisplayEntry(
+                    id: dispID,
+                    isBuiltin: false,
+                    name: name,
+                    m1ddcIndex: idx + 1,
+                    brightness: val,
+                    usesDDC: usesDDC
+                ))
+            }
+        }
+        return result
+    }
+
+    func probeExternalDDCAsync(completion: @escaping () -> Void) {
+        let displays = listDisplays().filter { !$0.isBuiltin }
+        guard !displays.isEmpty, FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/m1ddc") else {
+            return
+        }
+        DispatchQueue.global(qos: .utility).async {
+            var changed = false
+            for d in displays {
+                if self.ddcSupportCache[d.id] != nil { continue }
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
+                proc.arguments = ["display", "\(d.m1ddcIndex)", "get", "luminance"]
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if proc.terminationStatus == 0, let v = Double(out) {
+                        DispatchQueue.main.async {
+                            self.ddcSupportCache[d.id] = true
+                            self.ddcValues[d.id] = max(0, min(100, v))
+                        }
+                        changed = true
+                    } else {
+                        DispatchQueue.main.async {
+                            self.ddcSupportCache[d.id] = false
+                        }
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.ddcSupportCache[d.id] = false
+                    }
+                }
+            }
+            if changed {
+                DispatchQueue.main.async { completion() }
+            }
+        }
+    }
+
+    func setDisplayBrightness(_ entry: DisplayEntry, percent: Double) {
+        if entry.isBuiltin {
+            builtinSet(entry.id, percent: percent)
+            return
+        }
+        if ddcSupportCache[entry.id] == true {
+            let clamped = Int(max(0, min(100, percent)).rounded())
+            ddcValues[entry.id] = Double(clamped)
+            ddcDebounceWork[entry.id]?.cancel()
+            let work = DispatchWorkItem {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
+                proc.arguments = ["display", "\(entry.m1ddcIndex)", "set", "luminance", "\(clamped)"]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+            }
+            ddcDebounceWork[entry.id] = work
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.06, execute: work)
+        } else {
+            setSoftwareDimmer(displayID: entry.id, percent: percent)
+        }
+    }
+
+    private func setSoftwareDimmer(displayID: CGDirectDisplayID, percent: Double) {
+        let clamped = max(15, min(100, percent))
+        dimmerValues[displayID] = clamped
+
+        if clamped >= 99.5 {
+            if let win = dimmerWindows.removeValue(forKey: displayID) {
+                win.orderOut(nil)
+            }
+            return
+        }
+
+        let alpha = CGFloat(100.0 - clamped) / 100.0
+        if let win = dimmerWindows[displayID] {
+            win.backgroundColor = NSColor.black.withAlphaComponent(alpha)
+            return
+        }
+
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[key] as? NSNumber)?.uint32Value == displayID
+        }) else { return }
+
+        let win = NSWindow(
+            contentRect: screen.frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.setFrame(screen.frame, display: true)
+        win.backgroundColor = NSColor.black.withAlphaComponent(alpha)
+        win.isOpaque = false
+        win.hasShadow = false
+        win.ignoresMouseEvents = true
+        win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)))
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        win.orderFrontRegardless()
+        dimmerWindows[displayID] = win
+    }
+
+    // MARK: - Keyboard Backlight (CoreBrightness with Dynamic ID)
+
+    private typealias KBGetIDsFn = @convention(c) (AnyObject, Selector) -> AnyObject?
+    private typealias KBGetFn = @convention(c) (AnyObject, Selector, UInt64) -> Float
+    private typealias KBSetCommitFn = @convention(c) (AnyObject, Selector, Float, Int32, Bool, UInt64) -> Bool
+    private typealias KBSetAutoFn = @convention(c) (AnyObject, Selector, Bool, UInt64) -> Bool
+
+    private var lastNonZeroKbd: Double = 60
+
+    private lazy var kbClientPair: (AnyObject, UInt64)? = {
+        guard dlopen("/System/Library/PrivateFrameworks/CoreBrightness.framework/CoreBrightness", RTLD_NOW) != nil,
+              let cls = NSClassFromString("KeyboardBrightnessClient") as? NSObject.Type else {
+            return nil
+        }
+        let client = cls.init()
+        var kbID: UInt64 = 1
+        let idsSel = NSSelectorFromString("copyKeyboardBacklightIDs")
+        if client.responds(to: idsSel),
+           let imp = class_getMethodImplementation(object_getClass(client), idsSel) {
+            let fn = unsafeBitCast(imp, to: KBGetIDsFn.self)
+            if let ids = fn(client, idsSel) as? [NSNumber], let first = ids.first {
+                kbID = first.uint64Value
+            }
+        }
+        return (client, kbID)
+    }()
+
+    func kbdGet() -> Double? {
+        guard let (client, kbID) = kbClientPair else { return nil }
+        let sel = NSSelectorFromString("brightnessForKeyboard:")
+        guard client.responds(to: sel),
+              let imp = class_getMethodImplementation(object_getClass(client), sel) else { return nil }
+        let fn = unsafeBitCast(imp, to: KBGetFn.self)
+        let val = fn(client, sel, kbID)
+        if val < 0 { return nil }
+        let pct = Double((val * 100.0).rounded())
+        if pct > 0 { lastNonZeroKbd = pct }
+        return pct
+    }
+
+    func kbdSetAuto(_ enabled: Bool) {
+        guard let (client, kbID) = kbClientPair else { return }
+        let sel = NSSelectorFromString("enableAutoBrightness:forKeyboard:")
+        guard client.responds(to: sel),
+              let imp = class_getMethodImplementation(object_getClass(client), sel) else { return }
+        let fn = unsafeBitCast(imp, to: KBSetAutoFn.self)
+        _ = fn(client, sel, enabled, kbID)
+    }
+
+    func kbdSet(_ percent: Double) {
+        guard let (client, kbID) = kbClientPair else { return }
+        let clamped = max(0, min(100, percent))
+        if clamped > 0 { lastNonZeroKbd = clamped }
+        kbdSetAuto(false)
+        let sel = NSSelectorFromString("setBrightness:fadeSpeed:commit:forKeyboard:")
+        guard client.responds(to: sel),
+              let imp = class_getMethodImplementation(object_getClass(client), sel) else { return }
+        let fn = unsafeBitCast(imp, to: KBSetCommitFn.self)
+        _ = fn(client, sel, Float(clamped / 100.0), 0, true, kbID)
+    }
+
+    func kbdToggle() -> Double {
+        let cur = kbdGet() ?? 0
+        if cur > 0 {
+            lastNonZeroKbd = cur
+            kbdSet(0)
+            return 0
+        } else {
+            let target = lastNonZeroKbd > 0 ? lastNonZeroKbd : 60
+            kbdSet(target)
+            return target
+        }
+    }
+
+    // MARK: - Finder Toggles
+
+    func isDesktopIconsVisible() -> Bool {
+        let out = runCapture("/usr/bin/defaults", ["read", "com.apple.finder", "CreateDesktop"])
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed == "0" || trimmed == "false" { return false }
+        return true
+    }
+
+    func toggleDesktopIcons() -> Bool {
+        let next = !isDesktopIconsVisible()
+        _ = runCapture("/usr/bin/defaults", ["write", "com.apple.finder", "CreateDesktop", "-bool", next ? "true" : "false"])
+        _ = runCapture("/usr/bin/killall", ["Finder"])
+        return next
+    }
+
+    func isHiddenFilesVisible() -> Bool {
+        let out = runCapture("/usr/bin/defaults", ["read", "com.apple.finder", "AppleShowAllFiles"])
+        let trimmed = out.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed == "1" || trimmed == "true"
+    }
+
+    func toggleHiddenFiles() -> Bool {
+        let next = !isHiddenFilesVisible()
+        _ = runCapture("/usr/bin/defaults", ["write", "com.apple.finder", "AppleShowAllFiles", "-bool", next ? "true" : "false"])
+        _ = runCapture("/usr/bin/killall", ["Finder"])
+        return next
+    }
+
+    private func runCapture(_ path: String, _ args: [String]) -> String {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: path)
+        proc.arguments = args
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        try? proc.run()
+        proc.waitUntilExit()
+        return String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    }
+
+    // MARK: - Screen Cleaning Mode
+
+    func startCleanMode() {
+        guard !cleanActive else { return }
+        cleanActive = true
+        NSApp.presentationOptions = [
+            .hideDock,
+            .hideMenuBar,
+            .disableProcessSwitching,
+            .disableHideApplication
+        ]
+
+        cleanWindows = []
+        for (idx, screen) in NSScreen.screens.enumerated() {
+            let win = CleanWindow(
+                contentRect: screen.frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            win.onExit = { [weak self] in self?.stopCleanMode() }
+            win.setFrame(screen.frame, display: true)
+            win.backgroundColor = .black
+            win.isOpaque = true
+            win.level = .screenSaver
+            win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            win.ignoresMouseEvents = false
+
+            if idx == 0 {
+                let label = NSTextField(labelWithString: "屏幕清洁模式  ·  连按 3 次 Esc 或按 ⌘Q 退出")
+                label.font = NSFont.systemFont(ofSize: 15, weight: .regular)
+                label.textColor = NSColor(white: 1.0, alpha: 0.24)
+                label.alignment = .center
+                label.sizeToFit()
+                label.frame = NSRect(
+                    x: (screen.frame.width - label.frame.width) / 2,
+                    y: 48,
+                    width: label.frame.width,
+                    height: label.frame.height
+                )
+                win.contentView?.addSubview(label)
+            }
+
+            win.makeKeyAndOrderFront(nil)
+            cleanWindows.append(win)
+        }
+
+        NSCursor.hide()
+        NSApp.activate(ignoringOtherApps: true)
+        cleanWindows.first?.makeKey()
+    }
+
+    func stopCleanMode() {
+        guard cleanActive else { return }
+        cleanActive = false
+        for w in cleanWindows {
+            w.orderOut(nil)
+        }
+        cleanWindows.removeAll()
+        NSCursor.unhide()
+        NSApp.presentationOptions = []
+    }
+}
+
+private final class CleanWindow: NSWindow {
+    private var escTimes: [Date] = []
+    var onExit: (() -> Void)?
+
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "q" {
+            onExit?()
+            return
+        }
+        if event.keyCode == 53 {
+            let now = Date()
+            escTimes.append(now)
+            escTimes = escTimes.filter { now.timeIntervalSince($0) <= 1.5 }
+            if escTimes.count >= 3 {
+                onExit?()
+                return
+            }
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+}
