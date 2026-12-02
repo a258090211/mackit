@@ -197,37 +197,54 @@ private func buildCalendarHTML(holidays: [String: HolidayInfo], todayIso: String
   .grid {
     display: grid;
     grid-template-columns: repeat(7, 1fr);
-    grid-template-rows: repeat(6, 36px);
+    grid-template-rows: repeat(6, 42px);
     gap: 2px;
   }
   .cell {
+    position: relative;
     border-radius: 9px;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
+    gap: 1px;
     cursor: pointer;
     transition: background 0.12s ease;
   }
   .cell:hover { background: var(--surface); }
   .cell.other .num { color: var(--text-dim); }
+  .cell.other .lunar { color: var(--text-dim); }
   .cell.wknd:not(.other):not(.today) .num { color: var(--text-muted); }
   .cell.selected:not(.today) { background: var(--accent-soft); }
   .cell.selected:not(.today) .num { color: var(--accent); font-weight: 600; }
+  .cell.selected:not(.today) .lunar { color: var(--accent); opacity: 0.85; }
   .cell.today .num {
     background: var(--accent);
     color: #fff;
     font-weight: 600;
-    box-shadow: 0 1px 4px rgba(0, 122, 255, 0.35);
+    box-shadow: 0 1px 5px var(--accent-soft);
   }
   .num {
-    width: 23px; height: 23px; border-radius: 50%;
+    width: 22px; height: 22px; border-radius: 50%;
     display: flex; align-items: center; justify-content: center;
     font-size: 12.5px; font-variant-numeric: tabular-nums;
   }
+  .lunar {
+    font-size: 9px;
+    line-height: 1.1;
+    color: var(--text-muted);
+    white-space: nowrap;
+    letter-spacing: -0.2px;
+  }
+  .lunar.fest {
+    color: var(--accent);
+    font-weight: 500;
+  }
   .dot {
+    position: absolute;
+    top: 4px; right: 5px;
     width: 4.5px; height: 4.5px; border-radius: 50%;
-    margin-top: 2px; background: transparent;
+    background: transparent;
   }
   .dot.off { background: var(--off); }
   .dot.work { background: var(--work); }
@@ -245,9 +262,11 @@ private func buildCalendarHTML(holidays: [String: HolidayInfo], todayIso: String
   .detail-card {
     margin-top: 8px; padding: 8px 11px; border-radius: 9px;
     background: var(--surface); display: flex; align-items: center;
-    justify-content: space-between; font-size: 12.5px;
+    justify-content: space-between; gap: 8px; font-size: 12.5px;
   }
+  .detail-left { display: flex; flex-direction: column; gap: 2px; }
   .detail-date { font-weight: 500; color: var(--text); }
+  .detail-lunar { font-size: 11px; color: var(--text-muted); }
   .pill { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 5px; }
   .pill.off { color: var(--off); background: var(--off-bg); }
   .pill.work { color: var(--work); background: var(--work-bg); }
@@ -325,12 +344,47 @@ function fmtRange(s, e) {
   const [, sm, sd] = s.split("-"), [, em, ed] = e.split("-");
   return s === e ? `${sm}/${sd}` : `${sm}/${sd}-${em}/${ed}`;
 }
+const LUNAR_DAYS = ["","初一","初二","初三","初四","初五","初六","初七","初八","初九","初十","十一","十二","十三","十四","十五","十六","十七","十八","十九","二十","廿一","廿二","廿三","廿四","廿五","廿六","廿七","廿八","廿九","三十"];
+const LUNAR_FESTIVALS = {
+  "正月-1": "春节", "正月-15": "元宵", "五月-5": "端午",
+  "七月-7": "七夕", "七月-15": "中元", "八月-15": "中秋",
+  "九月-9": "重阳", "腊月-8": "腊八", "腊月-23": "小年"
+};
+const lunarFmt = new Intl.DateTimeFormat("zh-CN-u-ca-chinese", { year: "numeric", month: "long", day: "numeric" });
+const lunarCache = new Map();
+function getLunar(dt) {
+  const key = `${dt.getFullYear()}-${dt.getMonth()+1}-${dt.getDate()}`;
+  if (lunarCache.has(key)) return lunarCache.get(key);
+  const parts = lunarFmt.formatToParts(dt);
+  let yearName = "", monthName = "", dayNum = 1;
+  for (const p of parts) {
+    if (p.type === "yearName") yearName = p.value;
+    else if (p.type === "month") monthName = p.value;
+    else if (p.type === "day") dayNum = parseInt(p.value, 10) || 1;
+  }
+  const dayStr = LUNAR_DAYS[dayNum] || String(dayNum);
+  const cleanMonth = monthName.replace(/^闰/, "");
+  let fest = LUNAR_FESTIVALS[`${cleanMonth}-${dayNum}`] || "";
+  if (!fest && cleanMonth === "腊月" && (dayNum === 29 || dayNum === 30)) {
+    const nextDay = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate() + 1);
+    const nextParts = lunarFmt.formatToParts(nextDay);
+    const nextM = (nextParts.find(p => p.type === "month") || {}).value || "";
+    const nextD = parseInt((nextParts.find(p => p.type === "day") || {}).value, 10) || 0;
+    if (nextM === "正月" && nextD === 1) fest = "除夕";
+  }
+  const label = fest || (dayNum === 1 ? monthName : dayStr);
+  const full = `农历${yearName ? yearName + "年 " : ""}${monthName}${dayStr}${fest ? " · " + fest : ""}`;
+  const res = { label, full, isFest: Boolean(fest) };
+  lunarCache.set(key, res);
+  return res;
+}
 function renderDetail(iso) {
   const dt = parseIso(iso), info = HOLIDAYS[iso], wd = WD_ZH[dt.getDay()];
+  const lunar = getLunar(dt);
   const dateText = `${dt.getFullYear()}年${dt.getMonth() + 1}月${dt.getDate()}日 周${wd}`;
   let cls = "normal", txt = (dt.getDay() === 0 || dt.getDay() === 6) ? "周末" : "工作日";
   if (info) { cls = info.isOffDay ? "off" : "work"; txt = info.isOffDay ? `休 · ${info.name}` : `班 · ${info.name}`; }
-  document.getElementById("detail").innerHTML = `<span class="detail-date">${dateText}</span><span class="pill ${cls}">${txt}</span>`;
+  document.getElementById("detail").innerHTML = `<div class="detail-left"><span class="detail-date">${dateText}</span><span class="detail-lunar">${lunar.full}</span></div><span class="pill ${cls}">${txt}</span>`;
 }
 function render() {
   document.getElementById("monthTitle").innerHTML = `<span>${viewMonth}月</span><span class="year">${viewYear}</span>`;
@@ -353,9 +407,11 @@ function render() {
     if (iso === TODAY_ISO) cell.classList.add("today");
     if (iso === selectedIso) cell.classList.add("selected");
     const numEl = document.createElement("div"); numEl.className = "num"; numEl.textContent = d;
+    const lunar = getLunar(new Date(y, m - 1, d));
+    const lunarEl = document.createElement("div"); lunarEl.className = "lunar" + (lunar.isFest ? " fest" : ""); lunarEl.textContent = lunar.label;
     const dotEl = document.createElement("div"); dotEl.className = "dot";
     if (info) dotEl.classList.add(info.isOffDay ? "off" : "work");
-    cell.appendChild(numEl); cell.appendChild(dotEl);
+    cell.appendChild(numEl); cell.appendChild(lunarEl); cell.appendChild(dotEl);
     cell.addEventListener("click", () => { selectedIso = iso; if (isOther) { viewYear = y; viewMonth = m; } render(); });
     grid.appendChild(cell);
   }
@@ -400,7 +456,7 @@ private final class CalendarWebVC: NSViewController {
     private var webView: WKWebView!
 
     override func loadView() {
-        let size = NSSize(width: 316, height: 446)
+        let size = NSSize(width: 316, height: 492)
         let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
         fx.material = .popover
         fx.blendingMode = .behindWindow
@@ -447,7 +503,7 @@ final class CalendarMenuController: NSObject, NSPopoverDelegate {
         _ = vc.view
 
         popover = NSPopover()
-        popover.contentSize = NSSize(width: 316, height: 446)
+        popover.contentSize = NSSize(width: 316, height: 492)
         popover.behavior = .applicationDefined
         popover.animates = false
         popover.contentViewController = vc
