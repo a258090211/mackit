@@ -232,11 +232,12 @@ private func buildCalendarHTML(holidays: [String: HolidayInfo], todayIso: String
   .lunar {
     font-size: 9px;
     line-height: 1.1;
+    min-height: 10px;
     color: var(--text-muted);
     white-space: nowrap;
     letter-spacing: -0.2px;
   }
-  .lunar.fest {
+  .lunar.fest, .lunar.term {
     color: var(--accent);
     font-weight: 500;
   }
@@ -350,10 +351,31 @@ const LUNAR_FESTIVALS = {
   "七月-7": "七夕", "七月-15": "中元", "八月-15": "中秋",
   "九月-9": "重阳", "腊月-8": "腊八", "腊月-23": "小年"
 };
+const SOLAR_TERMS = [
+  "小寒","大寒","立春","雨水","惊蛰","春分",
+  "清明","谷雨","立夏","小满","芒种","夏至",
+  "小暑","大暑","立秋","处暑","白露","秋分",
+  "寒露","霜降","立冬","小雪","大雪","冬至"
+];
+const SOLAR_TERM_INFO = [
+  0,21208,42467,63836,85337,107014,128867,150921,173149,195551,218072,240693,
+  263343,285989,308563,331033,353350,375494,397447,419210,440795,462224,483532,504758
+];
+function getSolarTerm(y, m, d) {
+  const baseUTC = Date.UTC(1900, 0, 6, 2, 5);
+  const yearMs = 31556925974.7 * (y - 1900);
+  for (let offset = 0; offset < 2; offset++) {
+    const idx = (m - 1) * 2 + offset;
+    const cst = new Date(baseUTC + yearMs + SOLAR_TERM_INFO[idx] * 60000 + 8 * 3600000);
+    if (cst.getUTCMonth() + 1 === m && cst.getUTCDate() === d) return SOLAR_TERMS[idx];
+  }
+  return "";
+}
 const lunarFmt = new Intl.DateTimeFormat("zh-CN-u-ca-chinese", { year: "numeric", month: "long", day: "numeric" });
 const lunarCache = new Map();
 function getLunar(dt) {
-  const key = `${dt.getFullYear()}-${dt.getMonth()+1}-${dt.getDate()}`;
+  const y = dt.getFullYear(), m = dt.getMonth() + 1, d = dt.getDate();
+  const key = `${y}-${m}-${d}`;
   if (lunarCache.has(key)) return lunarCache.get(key);
   const parts = lunarFmt.formatToParts(dt);
   let yearName = "", monthName = "", dayNum = 1;
@@ -366,15 +388,18 @@ function getLunar(dt) {
   const cleanMonth = monthName.replace(/^闰/, "");
   let fest = LUNAR_FESTIVALS[`${cleanMonth}-${dayNum}`] || "";
   if (!fest && cleanMonth === "腊月" && (dayNum === 29 || dayNum === 30)) {
-    const nextDay = new Date(dt.getFullYear(), dt.getMonth(), dt.getDate() + 1);
+    const nextDay = new Date(y, m - 1, d + 1);
     const nextParts = lunarFmt.formatToParts(nextDay);
     const nextM = (nextParts.find(p => p.type === "month") || {}).value || "";
     const nextD = parseInt((nextParts.find(p => p.type === "day") || {}).value, 10) || 0;
     if (nextM === "正月" && nextD === 1) fest = "除夕";
   }
-  const label = fest || (dayNum === 1 ? monthName : dayStr);
-  const full = `农历${yearName ? yearName + "年 " : ""}${monthName}${dayStr}${fest ? " · " + fest : ""}`;
-  const res = { label, full, isFest: Boolean(fest) };
+  const term = getSolarTerm(y, m, d);
+  // Apple Calendar style: only show grid label on festival, solar term, or 1st day of lunar month
+  const label = fest || term || (dayNum === 1 ? monthName : "");
+  const extras = [fest, term].filter(Boolean).join(" · ");
+  const full = `农历${yearName ? yearName + "年 " : ""}${monthName}${dayStr}${extras ? " · " + extras : ""}`;
+  const res = { label, full, isFest: Boolean(fest), isTerm: Boolean(term) };
   lunarCache.set(key, res);
   return res;
 }
@@ -408,7 +433,9 @@ function render() {
     if (iso === selectedIso) cell.classList.add("selected");
     const numEl = document.createElement("div"); numEl.className = "num"; numEl.textContent = d;
     const lunar = getLunar(new Date(y, m - 1, d));
-    const lunarEl = document.createElement("div"); lunarEl.className = "lunar" + (lunar.isFest ? " fest" : ""); lunarEl.textContent = lunar.label;
+    const lunarEl = document.createElement("div");
+    lunarEl.className = "lunar" + (lunar.isFest ? " fest" : (lunar.isTerm ? " term" : ""));
+    lunarEl.textContent = lunar.label;
     const dotEl = document.createElement("div"); dotEl.className = "dot";
     if (info) dotEl.classList.add(info.isOffDay ? "off" : "work");
     cell.appendChild(numEl); cell.appendChild(lunarEl); cell.appendChild(dotEl);
