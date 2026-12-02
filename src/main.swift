@@ -19,15 +19,21 @@ final class MacKitAppDelegate: NSObject, NSApplicationDelegate {
         controlCenter.onWillOpen = { [weak self] in
             self?.calendar.closePopover()
             self?.sysMonitor.closePopover()
+            MiniLaunchpadController.shared.hide()
         }
         calendar.onWillOpen = { [weak self] in
             self?.controlCenter.closePopover()
             self?.sysMonitor.closePopover()
+            MiniLaunchpadController.shared.hide()
         }
         sysMonitor.onWillOpen = { [weak self] in
             self?.controlCenter.closePopover()
             self?.calendar.closePopover()
+            MiniLaunchpadController.shared.hide()
         }
+
+        // Preload Mini Launchpad app catalog in background for instant popup
+        MiniLaunchpadController.shared.preload()
 
         // Start MouseFix engine if Accessibility permission is already granted
         MouseFixEngine.shared.start()
@@ -42,6 +48,7 @@ final class MacKitAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MoleModel.shared.stopPreview()
         HardwareControl.shared.stopCaffeinate()
         MouseFixEngine.shared.stop()
         LogitechButtonDiverter.shared.restoreNativeBehavior()

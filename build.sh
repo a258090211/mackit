@@ -31,6 +31,8 @@ swiftc -O \
   "$PROJECT_DIR/src/SystemStatusPopover.swift" \
   "$PROJECT_DIR/src/UpdateManager.swift" \
   "$PROJECT_DIR/src/CalendarPopover.swift" \
+  "$PROJECT_DIR/src/MiniLaunchpad.swift" \
+  "$PROJECT_DIR/src/MolePopover.swift" \
   "$PROJECT_DIR/src/ControlCenterPopover.swift" \
   "$PROJECT_DIR/src/main.swift" \
   -o "$BIN_PATH" \

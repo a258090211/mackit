@@ -3,7 +3,6 @@ import SwiftUI
 
 struct MouseSettingsInlineView: View {
     @ObservedObject var engine = MouseFixEngine.shared
-    var onBack: () -> Void
     var onClosePopover: () -> Void
     var onSizeMayChange: () -> Void
 
@@ -14,29 +13,14 @@ struct MouseSettingsInlineView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            // Header with Back button + Master Toggle
+    // Header with Title + Master Toggle
             HStack(spacing: 6) {
-                Button {
-                    onBack()
-                } label: {
-                    HStack(spacing: 2) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("返回")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.07))
-                    .cornerRadius(5)
-                }
-                .buttonStyle(.plain)
-
+                Image(systemName: "computermouse")
+                    .font(.system(size: 12))
+                    .foregroundColor(engine.config.enabled && hasAccessibility ? .accentColor : .secondary)
                 Text("鼠标增强")
                     .font(.system(size: 12.5, weight: .semibold))
-
                 Spacer()
-
                 Toggle("", isOn: $engine.config.enabled)
                     .toggleStyle(.switch)
                     .controlSize(.mini)
@@ -105,9 +89,6 @@ struct MouseSettingsInlineView: View {
             }
             .padding(.horizontal, 2)
         }
-        .padding(14)
-        .frame(width: 316)
-        .fixedSize(horizontal: false, vertical: true)
         .onChange(of: selectedTab) { _ in
             DispatchQueue.main.async { onSizeMayChange() }
         }

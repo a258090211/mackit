@@ -37,6 +37,6 @@ if [[ "${1:-}" == "--publish" ]]; then
   else
     gh release create "v${VERSION}" "$DIST_DIR/$ZIP_NAME" "$DIST_DIR/$DMG_NAME" \
       --title "MacKit v${VERSION}" \
-      --notes "MacKit v${VERSION} 正式版发布：包含快捷控制中心、中国节假日月历、系统状态监控与风扇控制、外接鼠标增强（罗技 HID++ 侧键 + 原生 DockSwipe 切桌面）及内置自动更新。"
+      --notes "MacKit v${VERSION} 正式版发布：新增原生毛玻璃「微启动台」（支持中文拼音/首字母搜索、键盘导航、右键置顶，并替换鼠标增强启动台绑定）；控制中心整合为「控制中心 / 鼠标增强 / Mole」三标签页，支持 Mole 图形化清理优化、内嵌 dry-run 预览及小窗内 PTY 直接卸载应用。"
   fi
 fi

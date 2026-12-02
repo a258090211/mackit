@@ -84,7 +84,7 @@ enum MouseClickAction: String, Codable, CaseIterable, Identifiable {
         case .missionControl: return "调度中心 (Mission Control)"
         case .showDesktop: return "显示桌面"
         case .appExpose: return "应用窗口 (App Exposé)"
-        case .launchpad: return "启动台"
+        case .launchpad: return "微启动台"
         case .back: return "后退 (⌘[)"
         case .forward: return "前进 (⌘])"
         case .spaceLeft: return "左侧桌面 (⌃←)"
@@ -508,9 +508,7 @@ final class MouseFixEngine: ObservableObject {
         case .appExpose:
             postSymbolicHotKey(33, fallbackKeyCode: 125, fallbackFlags: [.maskControl, .maskSecondaryFn]) // App Exposé
         case .launchpad:
-            DispatchQueue.main.async {
-                NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Launchpad.app"))
-            }
+            MiniLaunchpadController.shared.toggle()
         case .back:
             triggerKey(keyCode: 33, flags: .maskCommand) // Cmd+[
         case .forward:

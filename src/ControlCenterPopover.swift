@@ -1,6 +1,21 @@
 import Cocoa
 import SwiftUI
 
+enum ControlCenterTab: Int, CaseIterable, Identifiable {
+    case controlCenter = 0
+    case mouse = 1
+    case mole = 2
+
+    var id: Int { rawValue }
+    var label: String {
+        switch self {
+        case .controlCenter: return "控制中心"
+        case .mouse: return "鼠标增强"
+        case .mole: return "Mole"
+        }
+    }
+}
+
 final class ControlCenterModel: ObservableObject {
     @Published var isCaffeinateOn: Bool = false
     @Published var caffeinateLabel: String = ""
@@ -9,9 +24,7 @@ final class ControlCenterModel: ObservableObject {
     @Published var displays: [DisplayEntry] = []
     @Published var kbdAvailable: Bool = false
     @Published var kbdBrightness: Double = 0
-    @Published var mouseFixEnabled: Bool = true
-    @Published var hasAccessibility: Bool = false
-    @Published var showingMouseSettings: Bool = false
+    @Published var selectedTab: ControlCenterTab = .controlCenter
 
     func refresh() {
         let hw = HardwareControl.shared
@@ -28,10 +41,6 @@ final class ControlCenterModel: ObservableObject {
             kbdAvailable = false
         }
 
-        let mf = MouseFixEngine.shared
-        mouseFixEnabled = mf.config.enabled
-        hasAccessibility = mf.hasAccessibilityPermission
-
         hw.probeExternalDDCAsync { [weak self] in
             self?.displays = hw.listDisplays()
         }
@@ -47,18 +56,37 @@ struct ControlCenterView: View {
     private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
     var body: some View {
-        if model.showingMouseSettings {
-            MouseSettingsInlineView(
-                onBack: {
-                    model.showingMouseSettings = false
-                    model.refresh()
-                    DispatchQueue.main.async { onSizeMayChange() }
-                },
-                onClosePopover: onClosePopover,
-                onSizeMayChange: onSizeMayChange
-            )
-        } else {
-            mainControlCenterBody
+        VStack(spacing: 10) {
+            Picker("", selection: $model.selectedTab) {
+                ForEach(ControlCenterTab.allCases) { tab in
+                    Text(tab.label).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.regular)
+            .labelsHidden()
+
+            switch model.selectedTab {
+            case .controlCenter:
+                mainControlCenterBody
+            case .mouse:
+                MouseSettingsInlineView(
+                    onClosePopover: onClosePopover,
+                    onSizeMayChange: onSizeMayChange
+                )
+            case .mole:
+                MolePopoverView(
+                    model: MoleModel.shared,
+                    onClosePopover: onClosePopover,
+                    onSizeMayChange: onSizeMayChange
+                )
+            }
+        }
+        .padding(14)
+        .frame(width: 332)
+        .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: model.selectedTab) { _ in
+            DispatchQueue.main.async { onSizeMayChange() }
         }
     }
 
@@ -251,68 +279,7 @@ struct ControlCenterView: View {
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
             }
 
-            // 4. Mouse Enhancement (Mac Mouse Fix replacement)
-            VStack(spacing: 6) {
-                HStack {
-                    Image(systemName: "computermouse")
-                        .font(.system(size: 12))
-                        .foregroundColor(model.mouseFixEnabled && model.hasAccessibility ? .accentColor : .secondary)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("鼠标增强")
-                            .font(.system(size: 12, weight: .medium))
-                        Text("滚动 · 按键映射 · 指针加速度")
-                            .font(.system(size: 10))
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer()
-                    Button("设置") {
-                        model.showingMouseSettings = true
-                        DispatchQueue.main.async { onSizeMayChange() }
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.07))
-                    .cornerRadius(5)
-
-                    Toggle("", isOn: Binding(
-                        get: { model.mouseFixEnabled },
-                        set: { v in
-                            model.mouseFixEnabled = v
-                            MouseFixEngine.shared.config.enabled = v
-                            model.hasAccessibility = MouseFixEngine.shared.hasAccessibilityPermission
-                        }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.mini)
-                    .labelsHidden()
-                }
-
-                if model.mouseFixEnabled && !model.hasAccessibility {
-                    HStack {
-                        Text("需要「辅助功能」权限以接管鼠标事件")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(.orange)
-                        Spacer()
-                        Button("前往授权") {
-                            onClosePopover()
-                            MouseFixEngine.shared.requestAccessibilityPermission()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.orange.opacity(0.18))
-                        .foregroundColor(.orange)
-                        .cornerRadius(5)
-                    }
-                }
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
-
-            // 5. Footer: Version / Auto-Update & Quit
+            // 4. Footer: Version / Auto-Update, Mini Launchpad & Quit
             HStack(spacing: 8) {
                 switch updater.state {
                 case .checking:
@@ -367,6 +334,25 @@ struct ControlCenterView: View {
 
                 Spacer()
 
+                Button {
+                    onClosePopover()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        MiniLaunchpadController.shared.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "square.grid.3x3")
+                            .font(.system(size: 10))
+                        Text("微启动台")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(Color.primary.opacity(0.07))
+                    .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+
                 Button("退出") {
                     HardwareControl.shared.stopCaffeinate()
                     MouseFixEngine.shared.stop()
@@ -379,9 +365,6 @@ struct ControlCenterView: View {
             }
             .padding(.horizontal, 2)
         }
-        .padding(14)
-        .frame(width: 316)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     private func switchTile(
@@ -491,8 +474,8 @@ final class ControlCenterMenuController: NSObject, NSPopoverDelegate {
 
     private func updatePopoverSize() {
         hosting.view.layoutSubtreeIfNeeded()
-        let fitted = hosting.sizeThatFits(in: NSSize(width: 316, height: 900))
-        let size = NSSize(width: 316, height: max(360, ceil(fitted.height)))
+        let fitted = hosting.sizeThatFits(in: NSSize(width: 332, height: 900))
+        let size = NSSize(width: 332, height: max(260, ceil(fitted.height)))
         hosting.view.frame.size = size
         popover.contentSize = size
     }
@@ -527,9 +510,6 @@ final class ControlCenterMenuController: NSObject, NSPopoverDelegate {
     func closePopover() {
         stopMonitor()
         if popover.isShown { popover.performClose(nil) }
-        if model.showingMouseSettings {
-            model.showingMouseSettings = false
-        }
     }
 
     private func stopMonitor() {
