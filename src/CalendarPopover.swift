@@ -197,7 +197,7 @@ private func buildCalendarHTML(holidays: [String: HolidayInfo], todayIso: String
   .grid {
     display: grid;
     grid-template-columns: repeat(7, 1fr);
-    grid-template-rows: repeat(6, 42px);
+    grid-template-rows: repeat(6, 38px);
     gap: 2px;
   }
   .cell {
@@ -395,8 +395,8 @@ function getLunar(dt) {
     if (nextM === "正月" && nextD === 1) fest = "除夕";
   }
   const term = getSolarTerm(y, m, d);
-  // Apple Calendar style: only show grid label on festival, solar term, or 1st day of lunar month
-  const label = fest || term || (dayNum === 1 ? monthName : "");
+  // Only show grid label on traditional festivals or 24 solar terms
+  const label = fest || term;
   const extras = [fest, term].filter(Boolean).join(" · ");
   const full = `农历${yearName ? yearName + "年 " : ""}${monthName}${dayStr}${extras ? " · " + extras : ""}`;
   const res = { label, full, isFest: Boolean(fest), isTerm: Boolean(term) };
@@ -483,7 +483,7 @@ private final class CalendarWebVC: NSViewController {
     private var webView: WKWebView!
 
     override func loadView() {
-        let size = NSSize(width: 316, height: 492)
+        let size = NSSize(width: 316, height: 520)
         let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
         fx.material = .popover
         fx.blendingMode = .behindWindow
@@ -530,7 +530,7 @@ final class CalendarMenuController: NSObject, NSPopoverDelegate {
         _ = vc.view
 
         popover = NSPopover()
-        popover.contentSize = NSSize(width: 316, height: 492)
+        popover.contentSize = NSSize(width: 316, height: 520)
         popover.behavior = .applicationDefined
         popover.animates = false
         popover.contentViewController = vc
