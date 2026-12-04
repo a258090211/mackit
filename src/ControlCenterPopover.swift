@@ -19,6 +19,7 @@ enum ControlCenterTab: Int, CaseIterable, Identifiable {
 final class ControlCenterModel: ObservableObject {
     @Published var isCaffeinateOn: Bool = false
     @Published var caffeinateLabel: String = ""
+    @Published var preventDisplaySleep: Bool = true
     @Published var desktopIconsVisible: Bool = true
     @Published var hiddenFilesVisible: Bool = false
     @Published var displays: [DisplayEntry] = []
@@ -30,6 +31,7 @@ final class ControlCenterModel: ObservableObject {
         let hw = HardwareControl.shared
         isCaffeinateOn = hw.isCaffeinateOn
         caffeinateLabel = hw.caffeinateRemainingLabel
+        preventDisplaySleep = hw.preventDisplaySleep
         desktopIconsVisible = hw.isDesktopIconsVisible()
         hiddenFilesVisible = hw.isHiddenFilesVisible()
         displays = hw.listDisplays()
@@ -98,7 +100,9 @@ struct ControlCenterView: View {
                     switchTile(
                         icon: model.isCaffeinateOn ? "cup.and.saucer.fill" : "cup.and.saucer",
                         title: "防休眠",
-                        subtitle: model.isCaffeinateOn ? "已开·\(model.caffeinateLabel)" : "允许息屏",
+                        subtitle: model.isCaffeinateOn
+                            ? "\(model.preventDisplaySleep ? "防锁屏" : "允许息屏")·\(model.caffeinateLabel)"
+                            : (model.preventDisplaySleep ? "防息屏锁屏" : "仅防系统休眠"),
                         active: model.isCaffeinateOn,
                         tint: .orange
                     ) {
@@ -145,28 +149,54 @@ struct ControlCenterView: View {
                 }
             }
 
-            // Caffeinate quick timer pills
-            HStack(spacing: 6) {
-                Text("防休眠定时")
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                Spacer()
-                ForEach([("常驻", 0), ("30m", 1800), ("1h", 3600), ("2h", 7200)], id: \.0) { item in
-                    Button(item.0) {
-                        HardwareControl.shared.startCaffeinate(seconds: item.1)
-                        model.refresh()
+            // Caffeinate quick timer & mode pills
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Text("防休眠定时")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    ForEach([("常驻", 0), ("30m", 1800), ("1h", 3600), ("2h", 7200)], id: \.0) { item in
+                        Button(item.0) {
+                            HardwareControl.shared.startCaffeinate(seconds: item.1)
+                            model.refresh()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(model.isCaffeinateOn && model.caffeinateLabel == item.0
+                                      ? Color.orange.opacity(0.22)
+                                      : Color.primary.opacity(0.06))
+                        )
+                        .foregroundColor(model.isCaffeinateOn && model.caffeinateLabel == item.0 ? .orange : .primary)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(model.isCaffeinateOn && model.caffeinateLabel == item.0
-                                  ? Color.orange.opacity(0.22)
-                                  : Color.primary.opacity(0.06))
-                    )
-                    .foregroundColor(model.isCaffeinateOn && model.caffeinateLabel == item.0 ? .orange : .primary)
+                }
+
+                HStack(spacing: 6) {
+                    Text("防休眠模式")
+                        .font(.system(size: 11))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    ForEach([("防息屏锁屏", true), ("仅防系统休眠", false)], id: \.0) { mode in
+                        Button(mode.0) {
+                            HardwareControl.shared.preventDisplaySleep = mode.1
+                            model.refresh()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(model.preventDisplaySleep == mode.1
+                                      ? Color.orange.opacity(0.2)
+                                      : Color.primary.opacity(0.06))
+                        )
+                        .foregroundColor(model.preventDisplaySleep == mode.1 ? .orange : .secondary)
+                    }
                 }
             }
             .padding(.horizontal, 2)
@@ -354,7 +384,7 @@ struct ControlCenterView: View {
                 .buttonStyle(.plain)
 
                 Button("退出") {
-                    HardwareControl.shared.stopCaffeinate()
+                    HardwareControl.shared.stopCaffeinate(clearPersistence: false)
                     MouseFixEngine.shared.stop()
                     LogitechButtonDiverter.shared.restoreNativeBehavior()
                     NSApp.terminate(nil)

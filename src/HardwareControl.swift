@@ -19,14 +19,41 @@ final class HardwareControl {
     private let confDir = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".config/mackit")
 
-    // MARK: - Native IOKit Caffeinate (Allows display sleep!)
+    // MARK: - Native IOKit Caffeinate (Prevent display sleep/lock by default; optional system-only mode)
+    private let preventDisplayKey = "MacKit.Caffeinate.PreventDisplaySleep.v1"
+    private let alwaysOnPersistKey = "MacKit.Caffeinate.AlwaysOnActive.v1"
+
     private var sleepAssertionID: IOPMAssertionID = 0
     private var isAssertionActive: Bool = false
     private var caffeinateTimer: Timer?
+    private var caffeinateEndDate: Date?
     var caffeinateRemainingLabel: String = ""
     var onCaffeinateChanged: ((Bool) -> Void)?
 
     var isCaffeinateOn: Bool { isAssertionActive }
+
+    /// When true (default), uses PreventUserIdleDisplaySleep to block display sleep & auto-lock.
+    /// When false, uses PreventUserIdleSystemSleep (allows display sleep / auto-lock).
+    var preventDisplaySleep: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: preventDisplayKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: preventDisplayKey)
+        }
+        set {
+            guard newValue != preventDisplaySleep else { return }
+            UserDefaults.standard.set(newValue, forKey: preventDisplayKey)
+            if isAssertionActive {
+                if let end = caffeinateEndDate {
+                    let remain = max(1, Int(ceil(end.timeIntervalSinceNow)))
+                    startCaffeinate(seconds: remain)
+                } else {
+                    startCaffeinate(seconds: 0)
+                }
+            }
+        }
+    }
 
     // MARK: - Live Software Dimmer Overlays (Zero flicker!)
     private var dimmerWindows: [CGDirectDisplayID: NSWindow] = [:]
@@ -45,19 +72,31 @@ final class HardwareControl {
 
     // MARK: - Caffeinate Control
 
+    func restoreCaffeinateIfNeeded() {
+        if UserDefaults.standard.bool(forKey: alwaysOnPersistKey) && !isAssertionActive {
+            startCaffeinate(seconds: 0)
+        }
+    }
+
     func toggleCaffeinate() {
         if isAssertionActive {
-            stopCaffeinate()
+            stopCaffeinate(clearPersistence: true)
         } else {
             startCaffeinate(seconds: 0)
         }
     }
 
     func startCaffeinate(seconds: Int) {
-        stopCaffeinate()
-        let reason = "MacKit 防休眠（允许息屏）" as CFString
+        stopCaffeinate(clearPersistence: false)
+        let preventDisplay = preventDisplaySleep
+        let assertionType = (preventDisplay
+            ? kIOPMAssertionTypePreventUserIdleDisplaySleep
+            : kIOPMAssertionTypePreventUserIdleSystemSleep) as CFString
+        let reason = (preventDisplay
+            ? "MacKit 防休眠（防息屏锁屏）"
+            : "MacKit 防休眠（允许息屏）") as CFString
         let res = IOPMAssertionCreateWithName(
-            kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
+            assertionType,
             IOPMAssertionLevel(kIOPMAssertionLevelOn),
             reason,
             &sleepAssertionID
@@ -65,21 +104,29 @@ final class HardwareControl {
         if res == kIOReturnSuccess {
             isAssertionActive = true
             if seconds > 0 {
-                let mins = seconds / 60
+                UserDefaults.standard.set(false, forKey: alwaysOnPersistKey)
+                caffeinateEndDate = Date().addingTimeInterval(TimeInterval(seconds))
+                let mins = max(1, (seconds + 59) / 60)
                 caffeinateRemainingLabel = mins >= 60 ? "\(mins / 60)h" : "\(mins)m"
                 caffeinateTimer = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds), repeats: false) { [weak self] _ in
-                    self?.stopCaffeinate()
+                    self?.stopCaffeinate(clearPersistence: true)
                 }
             } else {
+                UserDefaults.standard.set(true, forKey: alwaysOnPersistKey)
+                caffeinateEndDate = nil
                 caffeinateRemainingLabel = "常驻"
             }
             onCaffeinateChanged?(true)
         }
     }
 
-    func stopCaffeinate() {
+    func stopCaffeinate(clearPersistence: Bool = true) {
         caffeinateTimer?.invalidate()
         caffeinateTimer = nil
+        caffeinateEndDate = nil
+        if clearPersistence {
+            UserDefaults.standard.set(false, forKey: alwaysOnPersistKey)
+        }
         if isAssertionActive {
             IOPMAssertionRelease(sleepAssertionID)
             sleepAssertionID = 0

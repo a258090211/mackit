@@ -32,6 +32,9 @@ final class MacKitAppDelegate: NSObject, NSApplicationDelegate {
             MiniLaunchpadController.shared.hide()
         }
 
+        // Restore persistent always-on caffeinate if previously enabled
+        HardwareControl.shared.restoreCaffeinateIfNeeded()
+
         // Preload Mini Launchpad app catalog in background for instant popup
         MiniLaunchpadController.shared.preload()
 
@@ -49,7 +52,7 @@ final class MacKitAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MoleModel.shared.stopPreview()
-        HardwareControl.shared.stopCaffeinate()
+        HardwareControl.shared.stopCaffeinate(clearPersistence: false)
         MouseFixEngine.shared.stop()
         LogitechButtonDiverter.shared.restoreNativeBehavior()
     }

@@ -37,6 +37,6 @@ if [[ "${1:-}" == "--publish" ]]; then
   else
     gh release create "v${VERSION}" "$DIST_DIR/$ZIP_NAME" "$DIST_DIR/$DMG_NAME" \
       --title "MacKit v${VERSION}" \
-      --notes "MacKit v${VERSION} 正式版发布：新增原生毛玻璃「微启动台」（支持中文拼音/首字母搜索、键盘导航、右键置顶，并替换鼠标增强启动台绑定）；控制中心整合为「控制中心 / 鼠标增强 / Mole」三标签页，支持 Mole 图形化清理优化、内嵌 dry-run 预览及小窗内 PTY 直接卸载应用。"
+      --notes "MacKit v${VERSION} 正式版发布：升级防休眠功能，默认启用「防息屏锁屏」（PreventUserIdleDisplaySleep）避免自动锁屏，支持一键切换「仅防系统休眠」模式，并支持「常驻」防休眠重启后自动恢复。"
   fi
 fi
