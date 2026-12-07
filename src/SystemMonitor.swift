@@ -5,6 +5,32 @@ import IOKit
 
 // MARK: - System Monitor Configuration
 
+enum MenuBarMetricKind: String, CaseIterable, Codable, Identifiable {
+    case cpu
+    case memory
+    case temperature
+    case fan
+    case battery
+    case gpu
+    case disk
+    case network
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .cpu: return "CPU"
+        case .memory: return "内存"
+        case .temperature: return "温度"
+        case .fan: return "风扇"
+        case .battery: return "电池"
+        case .gpu: return "GPU"
+        case .disk: return "磁盘"
+        case .network: return "网速"
+        }
+    }
+}
+
 struct SystemMonitorConfig: Codable, Equatable {
     var showCPU: Bool = true
     var showMemory: Bool = true
@@ -16,6 +42,7 @@ struct SystemMonitorConfig: Codable, Equatable {
     var showNetwork: Bool = false
     var stackedMenuBar: Bool = true
     var refreshInterval: Double = 2.0
+    var metricOrder: [MenuBarMetricKind] = MenuBarMetricKind.allCases
 
     init() {}
 
@@ -31,6 +58,52 @@ struct SystemMonitorConfig: Codable, Equatable {
         showNetwork = try c.decodeIfPresent(Bool.self, forKey: .showNetwork) ?? false
         stackedMenuBar = try c.decodeIfPresent(Bool.self, forKey: .stackedMenuBar) ?? true
         refreshInterval = try c.decodeIfPresent(Double.self, forKey: .refreshInterval) ?? 2.0
+        let decodedOrder = try c.decodeIfPresent([MenuBarMetricKind].self, forKey: .metricOrder) ?? []
+        var normalized: [MenuBarMetricKind] = []
+        for item in decodedOrder where !normalized.contains(item) {
+            normalized.append(item)
+        }
+        for item in MenuBarMetricKind.allCases where !normalized.contains(item) {
+            normalized.append(item)
+        }
+        metricOrder = normalized
+    }
+
+    func isEnabled(_ kind: MenuBarMetricKind) -> Bool {
+        switch kind {
+        case .cpu: return showCPU
+        case .memory: return showMemory
+        case .temperature: return showTemperature
+        case .fan: return showFan
+        case .battery: return showBattery
+        case .gpu: return showGPU
+        case .disk: return showDisk
+        case .network: return showNetwork
+        }
+    }
+
+    mutating func setEnabled(_ enabled: Bool, for kind: MenuBarMetricKind) {
+        switch kind {
+        case .cpu: showCPU = enabled
+        case .memory: showMemory = enabled
+        case .temperature: showTemperature = enabled
+        case .fan: showFan = enabled
+        case .battery: showBattery = enabled
+        case .gpu: showGPU = enabled
+        case .disk: showDisk = enabled
+        case .network: showNetwork = enabled
+        }
+    }
+
+    mutating func moveMetric(_ kind: MenuBarMetricKind, by delta: Int) {
+        guard let idx = metricOrder.firstIndex(of: kind) else { return }
+        let target = idx + delta
+        guard target >= 0 && target < metricOrder.count else { return }
+        metricOrder.swapAt(idx, target)
+    }
+
+    mutating func resetMetricOrder() {
+        metricOrder = MenuBarMetricKind.allCases
     }
 }
 
@@ -125,7 +198,10 @@ final class SystemMetricsCollector {
         var batteryFullyCharged: Bool = false
         var batteryPowerWatts: Double = 0       // +charging, -discharging (from battery Voltage * Amperage)
         var systemPowerInWatts: Double = 0      // live wall/adapter input power (from PowerTelemetryData.SystemPowerIn)
+        var systemLoadWatts: Double = 0         // estimated system load (input - battery charge, or |discharge|)
         var adapterMaxWatts: Int = 0            // e.g. 65W PD charger
+        var batteryCycleCount: Int = 0
+        var batteryHealthPercent: Int = 0
         var batteryHistory: [Double] = []
     }
 
@@ -245,7 +321,10 @@ final class SystemMetricsCollector {
                 snap.batteryFullyCharged = bat.fullyCharged
                 snap.batteryPowerWatts = bat.batteryPowerWatts
                 snap.systemPowerInWatts = bat.systemPowerInWatts
+                snap.systemLoadWatts = bat.systemLoadWatts
                 snap.adapterMaxWatts = bat.adapterMaxWatts
+                snap.batteryCycleCount = bat.cycleCount
+                snap.batteryHealthPercent = bat.healthPercent
                 let watts = bat.externalConnected
                     ? max(abs(bat.batteryPowerWatts), bat.systemPowerInWatts)
                     : abs(bat.batteryPowerWatts)
@@ -574,7 +653,10 @@ final class SystemMetricsCollector {
         let fullyCharged: Bool
         let batteryPowerWatts: Double
         let systemPowerInWatts: Double
+        let systemLoadWatts: Double
         let adapterMaxWatts: Int
+        let cycleCount: Int
+        let healthPercent: Int
     }
 
     private func readBatteryInfo() -> BatteryInfo? {
@@ -608,10 +690,27 @@ final class SystemMetricsCollector {
             sysPowerInWatts = powerInMW / 1000.0
         }
 
+        let systemLoadWatts: Double
+        if externalConnected && sysPowerInWatts > 0.1 {
+            systemLoadWatts = max(0, sysPowerInWatts - max(0, batteryWatts))
+        } else {
+            systemLoadWatts = abs(batteryWatts)
+        }
+
         var adapterWatts = 0
         if let adapter = dict["AdapterDetails"] as? [String: Any],
            let w = (adapter["Watts"] as? NSNumber)?.intValue {
             adapterWatts = w
+        }
+
+        let cycleCount = (dict["CycleCount"] as? Int) ?? 0
+        let designCap = (dict["DesignCapacity"] as? Int) ?? 0
+        let rawMaxCap = (dict["AppleRawMaxCapacity"] as? Int) ?? (dict["NominalChargeCapacity"] as? Int) ?? 0
+        let healthPercent: Int
+        if designCap > 0 && rawMaxCap > 0 {
+            healthPercent = min(100, max(0, Int((Double(rawMaxCap) / Double(designCap) * 100.0).rounded())))
+        } else {
+            healthPercent = 0
         }
 
         return BatteryInfo(
@@ -621,7 +720,10 @@ final class SystemMetricsCollector {
             fullyCharged: fullyCharged,
             batteryPowerWatts: batteryWatts,
             systemPowerInWatts: sysPowerInWatts,
-            adapterMaxWatts: adapterWatts
+            systemLoadWatts: systemLoadWatts,
+            adapterMaxWatts: adapterWatts,
+            cycleCount: cycleCount,
+            healthPercent: healthPercent
         )
     }
 
@@ -825,6 +927,56 @@ final class FanController: ObservableObject {
         runHelper(arguments: ["set", "\(rpm)"], completion: completion)
     }
 
+    enum PowerMode: String, CaseIterable, Identifiable {
+        case low
+        case auto
+        case high
+
+        var id: String { rawValue }
+        var label: String {
+            switch self {
+            case .low: return "低电量"
+            case .auto: return "自动"
+            case .high: return "高功率"
+            }
+        }
+    }
+
+    func setPowerMode(_ mode: PowerMode, completion: ((Bool, String?) -> Void)? = nil) {
+        let args = ["powermode", mode.rawValue]
+        // Only MacKit's own helper supports `powermode`; upgrade/install if missing or legacy.
+        if isSetuidRootExecutable(Self.installedHelperPath) {
+            guard acquireFlightLock() else { return }
+            setBusy(true)
+            queue.async { [weak self] in
+                guard let self else { return }
+                let (ok, err) = self.executeDirect(executable: Self.installedHelperPath, arguments: args)
+                self.releaseFlightLock()
+                // If an older mackit-fan-ctl binary rejected `powermode` with exit 64, reinstall & run once
+                if !ok, let err, err.contains("usage:") {
+                    guard let src = self.bundledHelperPath, FileManager.default.fileExists(atPath: src) else {
+                        self.finish(ok: false, error: err, completion: completion)
+                        return
+                    }
+                    let installPart = self.installHelperShellCommand(source: src)
+                    let execPart = ([Self.installedHelperPath] + args).map(self.shellEscape).joined(separator: " ")
+                    self.runWithAdminPrivileges(shellCommand: "\(installPart) && \(execPart)", completion: completion)
+                    return
+                }
+                self.finish(ok: ok, error: err, completion: completion)
+            }
+            return
+        }
+
+        guard let src = bundledHelperPath, FileManager.default.fileExists(atPath: src) else {
+            completion?(false, "未找到内置控制程序 mackit-fan-ctl")
+            return
+        }
+        let installPart = installHelperShellCommand(source: src)
+        let execPart = ([Self.installedHelperPath] + args).map(shellEscape).joined(separator: " ")
+        runWithAdminPrivileges(shellCommand: "\(installPart) && \(execPart)", completion: completion)
+    }
+
     func installPasswordlessHelper(completion: ((Bool, String?) -> Void)? = nil) {
         guard let src = bundledHelperPath, FileManager.default.fileExists(atPath: src) else {
             completion?(false, "未找到内置风扇控制程序 mackit-fan-ctl")
@@ -977,12 +1129,30 @@ enum MetricFormatters {
 
 // MARK: - Observable Store
 
+enum MemoryPressureLevel: Equatable {
+    case normal
+    case warning
+    case critical
+
+    var label: String? {
+        switch self {
+        case .normal: return nil
+        case .warning: return "内存紧张"
+        case .critical: return "内存告急"
+        }
+    }
+}
+
 final class SystemMonitorStore: ObservableObject {
     static let shared = SystemMonitorStore()
 
     private let storageKey = "MacKit.SystemMonitorConfig.v1"
     private let collector = SystemMetricsCollector()
+    private let sampleQueue = DispatchQueue(label: "com.local.mackit.monitor.sample", qos: .utility)
     private var timer: Timer?
+    private var isDisplayAsleep = false
+    private var isSampling = false
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
 
     @Published var config: SystemMonitorConfig {
         didSet {
@@ -994,9 +1164,13 @@ final class SystemMonitorStore: ObservableObject {
     }
 
     @Published private(set) var snapshot = SystemMetricsCollector.Snapshot()
+    @Published private(set) var memoryPressure: MemoryPressureLevel = .normal
+    @Published private(set) var isLowPowerMode: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
+
     var isPopoverOpen: Bool = false {
         didSet {
             if isPopoverOpen {
+                isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
                 sampleNow(allMetrics: true)
             }
         }
@@ -1011,8 +1185,59 @@ final class SystemMonitorStore: ObservableObject {
         } else {
             self.config = SystemMonitorConfig()
         }
+        setupLifecycleAndEvents()
         sampleNow(allMetrics: true)
         restartTimer()
+    }
+
+    private func setupLifecycleAndEvents() {
+        // 1. Pause polling while screen/system sleeps to save energy
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.isDisplayAsleep = true
+            self?.timer?.invalidate()
+            self?.timer = nil
+        }
+        ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.isDisplayAsleep = true
+            self?.timer?.invalidate()
+            self?.timer = nil
+        }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.isDisplayAsleep = false
+            self?.sampleNow(allMetrics: self?.isPopoverOpen ?? false)
+            self?.restartTimer()
+        }
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.isDisplayAsleep = false
+            self?.sampleNow(allMetrics: self?.isPopoverOpen ?? false)
+            self?.restartTimer()
+        }
+
+        // 2. Event-driven Low Power Mode observer (zero polling)
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.isLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+
+        // 3. Event-driven Memory Pressure monitor (zero polling)
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
+        src.setEventHandler { [weak self, weak src] in
+            guard let self, let src else { return }
+            let mask = src.data
+            if mask.contains(.critical) {
+                self.memoryPressure = .critical
+            } else if mask.contains(.warning) {
+                self.memoryPressure = .warning
+            } else {
+                self.memoryPressure = .normal
+            }
+        }
+        src.resume()
+        self.memoryPressureSource = src
     }
 
     private func saveConfig() {
@@ -1023,16 +1248,27 @@ final class SystemMonitorStore: ObservableObject {
 
     func restartTimer() {
         timer?.invalidate()
+        timer = nil
+        guard !isDisplayAsleep else { return }
         let interval = max(1.0, min(10.0, config.refreshInterval))
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
-            guard let self else { return }
+            guard let self, !self.isDisplayAsleep else { return }
             self.sampleNow(allMetrics: self.isPopoverOpen)
         }
     }
 
     func sampleNow(allMetrics: Bool = true) {
-        let snap = collector.sample(allMetrics: allMetrics, config: config)
-        snapshot = snap
-        onMenuBarNeedsUpdate?()
+        guard !isSampling else { return }
+        isSampling = true
+        let cfg = config
+        sampleQueue.async { [weak self] in
+            guard let self else { return }
+            let snap = self.collector.sample(allMetrics: allMetrics, config: cfg)
+            DispatchQueue.main.async {
+                self.isSampling = false
+                self.snapshot = snap
+                self.onMenuBarNeedsUpdate?()
+            }
+        }
     }
 }

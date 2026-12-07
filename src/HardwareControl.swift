@@ -59,6 +59,7 @@ final class HardwareControl {
     private var dimmerWindows: [CGDirectDisplayID: NSWindow] = [:]
     private var dimmerValues: [CGDirectDisplayID: Double] = [:]
     private var ddcSupportCache: [CGDirectDisplayID: Bool] = [:]
+    private var ddcNativeCache: [CGDirectDisplayID: Bool] = [:]
     private var ddcValues: [CGDirectDisplayID: Double] = [:]
     private var ddcDebounceWork: [CGDirectDisplayID: DispatchWorkItem] = [:]
 
@@ -68,6 +69,15 @@ final class HardwareControl {
 
     private init() {
         try? FileManager.default.createDirectory(at: confDir, withIntermediateDirectories: true)
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.ddcSupportCache.removeAll()
+            self?.ddcNativeCache.removeAll()
+            NativeDDC.shared.invalidateCache()
+        }
     }
 
     // MARK: - Caffeinate Control
@@ -200,43 +210,87 @@ final class HardwareControl {
 
     func probeExternalDDCAsync(completion: @escaping () -> Void) {
         let displays = listDisplays().filter { !$0.isBuiltin }
-        guard !displays.isEmpty, FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/m1ddc") else {
+        guard !displays.isEmpty else { return }
+
+        let group = DispatchGroup()
+        var anyChanged = false
+
+        for d in displays {
+            if ddcSupportCache[d.id] != nil { continue }
+
+            // 1. Prefer native Apple Silicon IOAVService DDC (zero subprocess, no m1ddc needed)
+            if NativeDDC.shared.isAvailable {
+                group.enter()
+                NativeDDC.shared.readVCP(displayID: d.id, code: .brightness) { [weak self] val in
+                    guard let self else { group.leave(); return }
+                    if let val {
+                        DispatchQueue.main.async {
+                            self.ddcSupportCache[d.id] = true
+                            self.ddcNativeCache[d.id] = true
+                            self.ddcValues[d.id] = max(0, min(100, val.percent))
+                            anyChanged = true
+                            group.leave()
+                        }
+                    } else {
+                        // Fall back to m1ddc if installed
+                        self.probeExternalViaM1DDC(d) { ok in
+                            if ok { anyChanged = true }
+                            group.leave()
+                        }
+                    }
+                }
+            } else {
+                group.enter()
+                probeExternalViaM1DDC(d) { ok in
+                    if ok { anyChanged = true }
+                    group.leave()
+                }
+            }
+        }
+
+        group.notify(queue: .main) {
+            if anyChanged { completion() }
+        }
+    }
+
+    private func probeExternalViaM1DDC(_ d: DisplayEntry, completion: @escaping (Bool) -> Void) {
+        guard FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/m1ddc") else {
+            DispatchQueue.main.async {
+                self.ddcSupportCache[d.id] = false
+                completion(false)
+            }
             return
         }
         DispatchQueue.global(qos: .utility).async {
-            var changed = false
-            for d in displays {
-                if self.ddcSupportCache[d.id] != nil { continue }
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
-                proc.arguments = ["display", "\(d.m1ddcIndex)", "get", "luminance"]
-                let pipe = Pipe()
-                proc.standardOutput = pipe
-                proc.standardError = FileHandle.nullDevice
-                do {
-                    try proc.run()
-                    proc.waitUntilExit()
-                    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    if proc.terminationStatus == 0, let v = Double(out) {
-                        DispatchQueue.main.async {
-                            self.ddcSupportCache[d.id] = true
-                            self.ddcValues[d.id] = max(0, min(100, v))
-                        }
-                        changed = true
-                    } else {
-                        DispatchQueue.main.async {
-                            self.ddcSupportCache[d.id] = false
-                        }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
+            proc.arguments = ["display", "\(d.m1ddcIndex)", "get", "luminance"]
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+                let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if proc.terminationStatus == 0, let v = Double(out) {
+                    DispatchQueue.main.async {
+                        self.ddcSupportCache[d.id] = true
+                        self.ddcNativeCache[d.id] = false
+                        self.ddcValues[d.id] = max(0, min(100, v))
+                        completion(true)
                     }
-                } catch {
+                } else {
                     DispatchQueue.main.async {
                         self.ddcSupportCache[d.id] = false
+                        completion(false)
                     }
                 }
-            }
-            if changed {
-                DispatchQueue.main.async { completion() }
+            } catch {
+                DispatchQueue.main.async {
+                    self.ddcSupportCache[d.id] = false
+                    completion(false)
+                }
             }
         }
     }
@@ -247,22 +301,39 @@ final class HardwareControl {
             return
         }
         if ddcSupportCache[entry.id] == true {
-            let clamped = Int(max(0, min(100, percent)).rounded())
-            ddcValues[entry.id] = Double(clamped)
+            let clamped = max(0, min(100, percent)).rounded()
+            ddcValues[entry.id] = clamped
             ddcDebounceWork[entry.id]?.cancel()
+            let useNative = ddcNativeCache[entry.id] == true
             let work = DispatchWorkItem {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
-                proc.arguments = ["display", "\(entry.m1ddcIndex)", "set", "luminance", "\(clamped)"]
-                proc.standardOutput = FileHandle.nullDevice
-                proc.standardError = FileHandle.nullDevice
-                try? proc.run()
+                if useNative {
+                    NativeDDC.shared.writeVCP(displayID: entry.id, code: .brightness, percent: clamped)
+                } else {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
+                    proc.arguments = ["display", "\(entry.m1ddcIndex)", "set", "luminance", "\(Int(clamped))"]
+                    proc.standardOutput = FileHandle.nullDevice
+                    proc.standardError = FileHandle.nullDevice
+                    try? proc.run()
+                }
             }
             ddcDebounceWork[entry.id] = work
-            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.06, execute: work)
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.05, execute: work)
         } else {
             setSoftwareDimmer(displayID: entry.id, percent: percent)
         }
+    }
+
+    /// Adjusts the primary (built-in preferred, else main) display brightness by `delta` percent.
+    /// Used by menu bar scroll-wheel gesture.
+    @discardableResult
+    func adjustPrimaryBrightness(delta: Double) -> Double? {
+        let displays = listDisplays()
+        guard let target = displays.first(where: { $0.isBuiltin }) ?? displays.first else { return nil }
+        let minVal: Double = (target.isBuiltin || target.usesDDC) ? 0 : 15
+        let next = max(minVal, min(100, (target.brightness + delta).rounded()))
+        setDisplayBrightness(target, percent: next)
+        return next
     }
 
     private func setSoftwareDimmer(displayID: CGDirectDisplayID, percent: Double) {

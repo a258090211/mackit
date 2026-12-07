@@ -6,12 +6,14 @@
 
 ### 1. 快捷控制中心（菜单栏开关图标）
 - **防休眠（防息屏锁屏 / 仅防系统休眠）**：基于原生 IOKit `IOPMAssertion`，默认启用「防息屏锁屏」（`PreventUserIdleDisplaySleep`）防止自动息屏与锁屏，支持一键切换「仅防系统休眠」，提供常驻（重启自动恢复）及 `30m / 1h / 2h` 定时。
-- **多显示器亮度实时滑块**：
+- **多显示器亮度实时滑块 + 状态栏滚轮调节**：
   - 内建屏：基于 `DisplayServices` 实时调节 `0%–100%`。
-  - 外接屏：优先尝试 `m1ddc` 硬件 DDC/CI 调光；不支持 DDC 的外接屏自动回退为同进程穿透遮罩实时调光（`15%–100%`，恢复 `100%` 时自动销毁遮罩窗口，零闪烁）。
+  - 外接屏：优先使用内置纯 Swift 原生 Apple Silicon `IOAVService` DDC/CI 硬件调光（无需安装 `m1ddc`），支持热插拔自动刷新；次选 `m1ddc` 回退；不支持 DDC 的外接屏自动回退为同进程穿透遮罩实时调光（`15%–100%`，恢复 `100%` 时自动销毁遮罩窗口，零闪烁）。
+  - 菜单栏控制中心图标支持**直接滚动滚轮**快速微调主屏亮度。
 - **键盘背光实时滑块**：基于 `CoreBrightness` 动态获取硬件键盘 ID，支持一键开关、滑块无级调节及「自动」恢复系统环境光调节。
 - **Finder 常用切换**：一键隐藏/显示桌面图标、显示/隐藏系统隐藏文件。
 - **屏幕清洁模式**：全屏纯黑覆盖所有显示器、隐藏光标并屏蔽常规键鼠误触，连按 3 次 `Esc` 或按 `⌘Q` 退出。
+- **全局快捷键（免辅助功能权限）**：基于原生 Carbon `RegisterEventHotKey`，无需授予辅助功能权限即可一键开启/切换「微启动台」「防休眠」「屏幕清洁」全局热键，并内置冲突检测与防连发门控。
 
 ### 2. 中国大陆节假日月历（菜单栏日期图标）
 - 菜单栏常显 `MM/DD 周X`，遇法定放假或调休补班自动追加 `休` / `班` 标识。
@@ -20,9 +22,10 @@
 - 节假日数据源采用 [`NateScarlet/holiday-cn`](https://github.com/NateScarlet/holiday-cn)，自动缓存至 `~/.config/swiftbar-switch/holidays_<year>.json`，离线可用且跨年自动更新。
 - 右键点击菜单栏日期可快速打开系统日历或手动刷新节假日数据。
 
-### 3. 系统状态监控与风扇控制（菜单栏实时指标）
-- **零子进程原生采集**：`host_processor_info`（CPU）、`HOST_VM_INFO64`（内存）、`IOHIDEventSystem` / `AppleSMC`（芯片温度与风扇转速）、`IOAccelerator`（GPU）、APFS 磁盘空间、`getifaddrs`（实时网速）。
-- **状态栏实时展示**：支持「双行紧凑」与「单行」两种样式，按需勾选 `CPU / 内存 / 温度 / 风扇 / GPU / 磁盘 / 网速`，高负载自动橙/红预警，手动风扇显示橙色 `M` 标识。
+### 3. 系统状态监控、电池详情与风扇/电源控制（菜单栏实时指标）
+- **零子进程原生采集与低功耗调度**：`host_processor_info`（CPU）、`HOST_VM_INFO64`（内存）、`IOHIDEventSystem` / `AppleSMC`（芯片温度与风扇转速）、`IOAccelerator`（GPU）、APFS 磁盘空间、`getifaddrs`（实时网速）；后台串行队列采样、息屏/休眠自动暂停，并通过 `DispatchSourceMemoryPressure` 零轮询监听内存压力告警。
+- **状态栏实时展示**：支持「双行紧凑」与「单行」两种样式，按需勾选 `CPU / 内存 / 温度 / 风扇 / 电池 / GPU / 磁盘 / 网速`，高负载自动橙/红预警，手动风扇显示橙色 `M` 标识。
+- **电池深度信息与电源模式**：展示电池健康度、循环次数、适配器输入与整机估算功耗，支持复用 `mackit-fan-ctl` 切换「低电量 / 自动 / 高功率」电源模式（无风扇机型亦可用）。
 - **风扇转速控制**：左键弹窗支持 5 档预设（自动 / 静音 2000 / 均衡 3500 / 强冷 5200 / 全速）+ 自定义 RPM 滑块 + 一次性免密授权（内置 `mackit-fan-ctl`，并自动兼容已授权的 `/usr/local/bin/pock-fan-ctl`）；右键状态栏指标可直接快捷切换风扇档位。
 
 ### 4. 外接鼠标增强（控制中心「鼠标增强」标签页）
@@ -51,19 +54,22 @@
 ├── Helper/
 │   └── mackit-fan-ctl.swift       # 独立 AppleSMC 风扇控制 CLI（Apple Silicon & Intel）
 └── src/
-    ├── main.swift                 # 应用入口与各菜单栏模块编排
+    ├── main.swift                 # 应用入口、单实例锁与各菜单栏模块编排
+    ├── SingleInstanceGuard.swift  # 基于 Bundle ID 隔离的 flock 单实例互斥锁
+    ├── CarbonHotKey.swift         # 零辅助功能权限 Carbon 全局热键引擎
+    ├── NativeDDC.swift            # 纯 Swift 原生 Apple Silicon IOAVService DDC/CI 引擎
     ├── HardwareControl.swift      # IOKit 防休眠、多屏亮度/遮罩调光、键盘背光、Finder 开关、屏幕清洁模式
     ├── LogitechButtonDiverter.swift # 罗技 HID++ 2.0 侧键转发器（支持按住侧键 + 滚轮）
     ├── DockSwipeSimulator.swift   # 原生 DockSwipe 三指横滑手势模拟器（跟手切换桌面空间）
     ├── MouseFixEngine.swift       # CGEventTap 鼠标滚轮平滑/反转、按键映射、指针加速度引擎
     ├── MouseSettingsWindow.swift  # 控制中心内嵌鼠标增强设置视图
-    ├── SystemMonitor.swift        # 零子进程系统指标/电池功率采集引擎与 AppleSMC 风扇控制器
-    ├── SystemStatusPopover.swift  # 菜单栏实时状态栏视图与监控/风扇控制弹窗
-    ├── UpdateManager.swift        # GitHub Releases 自动检查更新与一键下载替换
+    ├── SystemMonitor.swift        # 后台串行原生采集、内存压力事件源、电池深度信息与风扇/电源控制器
+    ├── SystemStatusPopover.swift  # 菜单栏实时状态栏视图与监控/电源/风扇控制弹窗
+    ├── UpdateManager.swift        # GitHub Releases 自动更新（多镜像源回退 + 全屏免打扰）
     ├── CalendarPopover.swift      # 中国节假日数据缓存与毛玻璃交互月历弹窗（跟随系统强调色）
     ├── MiniLaunchpad.swift        # 轻量原生毛玻璃微启动台（拼音/首字母搜索、置顶、键盘导航）
     ├── MolePopover.swift          # Mole CLI 图形化状态栏菜单（内嵌 dry-run 预览、历史记录、终端联动）
-    └── ControlCenterPopover.swift # 原生 SwiftUI 控制中心弹窗与实时滑块
+    └── ControlCenterPopover.swift # 原生 SwiftUI 控制中心弹窗、状态栏滚轮调亮度与全局热键配置
 ```
 
 ---

@@ -484,16 +484,15 @@ private final class CalendarWebVC: NSViewController {
 
     override func loadView() {
         let size = NSSize(width: 316, height: 520)
-        let fx = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        fx.material = .popover
-        fx.blendingMode = .behindWindow
-        fx.state = .active
+        let container = NSView(frame: NSRect(origin: .zero, size: size))
+        container.wantsLayer = true
+        container.layer?.backgroundColor = NSColor.clear.cgColor
 
-        webView = WKWebView(frame: fx.bounds, configuration: WKWebViewConfiguration())
+        webView = WKWebView(frame: container.bounds, configuration: WKWebViewConfiguration())
         webView.autoresizingMask = [.width, .height]
         webView.setValue(false, forKey: "drawsBackground")
-        fx.addSubview(webView)
-        self.view = fx
+        container.addSubview(webView)
+        self.view = container
     }
 
     func updateContent(holidays: [String: HolidayInfo], todayIso: String) {
@@ -512,14 +511,12 @@ private final class CalendarWebVC: NSViewController {
     }
 }
 
-final class CalendarMenuController: NSObject, NSPopoverDelegate {
+final class CalendarMenuController: NSObject {
     private let statusItem: NSStatusItem
-    private let popover: NSPopover
+    private let panel: GlassPopoverPanel
     private let vc: CalendarWebVC
-    private var globalMonitor: Any?
     private var holidays: [String: HolidayInfo] = [:]
     private var lastRenderedDay: String = ""
-    private var lastGlobalCloseTime: TimeInterval = 0
     var onWillOpen: (() -> Void)?
 
     override init() {
@@ -529,14 +526,9 @@ final class CalendarMenuController: NSObject, NSPopoverDelegate {
         vc = CalendarWebVC()
         _ = vc.view
 
-        popover = NSPopover()
-        popover.contentSize = NSSize(width: 316, height: 520)
-        popover.behavior = .applicationDefined
-        popover.animates = false
-        popover.contentViewController = vc
+        panel = GlassPopoverPanel(contentViewController: vc)
 
         super.init()
-        popover.delegate = self
 
         if let btn = statusItem.button {
             btn.target = self
@@ -626,11 +618,11 @@ final class CalendarMenuController: NSObject, NSPopoverDelegate {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if popover.isShown {
+        if panel.isShown {
             closePopover()
             return
         }
-        if now - lastGlobalCloseTime < 0.08 { return }
+        if now - panel.lastGlobalCloseTime < 0.08 { return }
         openPopover()
     }
 
@@ -657,31 +649,10 @@ final class CalendarMenuController: NSObject, NSPopoverDelegate {
         onWillOpen?()
         checkDateChange()
         vc.syncSystemAccentColor()
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
-
-        stopMonitor()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self = self, self.popover.isShown else { return }
-            self.globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                self?.lastGlobalCloseTime = ProcessInfo.processInfo.systemUptime
-                self?.closePopover()
-            }
-        }
+        panel.show(relativeTo: btn, size: NSSize(width: 316, height: 520))
     }
 
     func closePopover() {
-        stopMonitor()
-        if popover.isShown { popover.performClose(nil) }
+        panel.closePanel()
     }
-
-    private func stopMonitor() {
-        if let m = globalMonitor {
-            NSEvent.removeMonitor(m)
-            globalMonitor = nil
-        }
-    }
-
-    func popoverShouldDetach(_ popover: NSPopover) -> Bool { false }
 }

@@ -71,19 +71,73 @@ struct SystemStatusPopoverView: View {
             // Optional Menu Bar Display Settings Drawer
             if showDisplaySettings {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("菜单栏显示项")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.secondary)
+                    HStack {
+                        Text("菜单栏显示项与顺序（从左到右）")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        if store.config.metricOrder != MenuBarMetricKind.allCases {
+                            Button("重置顺序") {
+                                store.config.resetMetricOrder()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.accentColor)
+                        }
+                    }
 
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 56), spacing: 6)], spacing: 6) {
-                        togglePill("CPU", isOn: $store.config.showCPU)
-                        togglePill("内存", isOn: $store.config.showMemory)
-                        togglePill("温度", isOn: $store.config.showTemperature)
-                        togglePill("风扇", isOn: $store.config.showFan)
-                        togglePill("电池", isOn: $store.config.showBattery)
-                        togglePill("GPU", isOn: $store.config.showGPU)
-                        togglePill("磁盘", isOn: $store.config.showDisk)
-                        togglePill("网速", isOn: $store.config.showNetwork)
+                    VStack(spacing: 4) {
+                        ForEach(Array(store.config.metricOrder.enumerated()), id: \.element.id) { idx, kind in
+                            let enabled = store.config.isEnabled(kind)
+                            HStack(spacing: 6) {
+                                Button {
+                                    store.config.setEnabled(!enabled, for: kind)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(enabled ? .accentColor : .secondary)
+                                        Text(kind.label)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundColor(enabled ? .primary : .secondary)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                HStack(spacing: 2) {
+                                    Button {
+                                        store.config.moveMetric(kind, by: -1)
+                                    } label: {
+                                        Image(systemName: "chevron.up")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .frame(width: 20, height: 18)
+                                            .background(Color.primary.opacity(idx == 0 ? 0.02 : 0.06))
+                                            .foregroundColor(idx == 0 ? .secondary.opacity(0.35) : .secondary)
+                                            .cornerRadius(4)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(idx == 0)
+
+                                    Button {
+                                        store.config.moveMetric(kind, by: 1)
+                                    } label: {
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .frame(width: 20, height: 18)
+                                            .background(Color.primary.opacity(idx == store.config.metricOrder.count - 1 ? 0.02 : 0.06))
+                                            .foregroundColor(idx == store.config.metricOrder.count - 1 ? .secondary.opacity(0.35) : .secondary)
+                                            .cornerRadius(4)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(idx == store.config.metricOrder.count - 1)
+                                }
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2.5)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(enabled ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03)))
+                        }
                     }
 
                     HStack(spacing: 8) {
@@ -121,12 +175,17 @@ struct SystemStatusPopoverView: View {
                     history: snap.cpuHistory
                 )
 
+                let memSub = String(format: "%.1f / %.0f GB", snap.memoryUsedGB, snap.memoryTotalGB)
+                    + (store.memoryPressure.label.map { " · \($0)" } ?? "")
+                let memTint: Color = store.memoryPressure == .critical
+                    ? .red
+                    : (store.memoryPressure == .warning ? .orange : loadColor(percent: snap.memoryPercent, warn: 75, high: 88, normal: .purple))
                 metricCard(
                     icon: "memorychip",
                     title: "内存",
                     value: "\(snap.memoryPercent)%",
-                    subtitle: String(format: "%.1f / %.0f GB", snap.memoryUsedGB, snap.memoryTotalGB),
-                    tint: loadColor(percent: snap.memoryPercent, warn: 75, high: 88, normal: .purple),
+                    subtitle: memSub,
+                    tint: memTint,
                     history: snap.memoryHistory
                 )
 
@@ -202,6 +261,61 @@ struct SystemStatusPopoverView: View {
                         history: snap.batteryHistory
                     )
                 }
+            }
+
+            // Battery depth & Power Mode bar (when battery present)
+            if snap.batteryPercent != nil {
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        if snap.batteryHealthPercent > 0 {
+                            Label("健康 \(snap.batteryHealthPercent)%", systemImage: "heart.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                        }
+                        if snap.batteryCycleCount > 0 {
+                            Text("循环 \(snap.batteryCycleCount) 次")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if snap.systemLoadWatts > 0.5 {
+                            Text("整机 \(MetricFormatters.formatWatts(snap.systemLoadWatts))")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        Text("电源模式")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        ForEach(FanController.PowerMode.allCases) { mode in
+                            let isActive = (mode == .low && store.isLowPowerMode)
+                            Button(mode.label) {
+                                fan.setPowerMode(mode) { _, _ in
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                        store.sampleNow(allMetrics: true)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(fan.isBusy)
+                            .font(.system(size: 10.5, weight: .medium))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5)
+                                    .fill(isActive ? Color.orange.opacity(0.22) : Color.primary.opacity(0.06))
+                            )
+                            .foregroundColor(isActive ? .orange : .primary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
             }
 
             // Fan Control Section (shown if hardware has fans)
@@ -445,31 +559,27 @@ struct SystemStatusPopoverView: View {
 
 // MARK: - Menu Bar Controller
 
-final class SystemStatusMenuController: NSObject, NSPopoverDelegate {
+final class SystemStatusMenuController: NSObject {
     private let statusItem: NSStatusItem
-    private let popover: NSPopover
+    private let panel: GlassPopoverPanel
     private let hosting: NSHostingController<SystemStatusPopoverView>
-    private var globalMonitor: Any?
-    private var lastGlobalCloseTime: TimeInterval = 0
     var onWillOpen: (() -> Void)?
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = "com.local.mackit.sysmonitor"
 
-        popover = NSPopover()
-        popover.behavior = .applicationDefined
-        popover.animates = false
-
         hosting = NSHostingController(rootView: SystemStatusPopoverView())
         hosting.sizingOptions = [.preferredContentSize]
+        panel = GlassPopoverPanel(contentViewController: hosting)
 
         super.init()
-        popover.delegate = self
+        panel.onClose = {
+            SystemMonitorStore.shared.isPopoverOpen = false
+        }
         hosting.rootView = SystemStatusPopoverView { [weak self] in
             self?.updatePopoverSize()
         }
-        popover.contentViewController = hosting
         updatePopoverSize()
 
         if let btn = statusItem.button {
@@ -487,11 +597,18 @@ final class SystemStatusMenuController: NSObject, NSPopoverDelegate {
 
     // MARK: - Menu Bar Rendering
 
+    private struct BatteryGraphic {
+        let percent: Int
+        let isCharging: Bool
+        let externalConnected: Bool
+        let fillColor: NSColor?
+    }
+
     private struct BarCell {
         let label: String
         let value: String
         let alertColor: NSColor?
-        var valueFirstInSingleLine: Bool = false
+        var batteryGraphic: BatteryGraphic? = nil
     }
 
     private func activeCells() -> [BarCell] {
@@ -500,54 +617,54 @@ final class SystemStatusMenuController: NSObject, NSPopoverDelegate {
         let snap = store.snapshot
         var cells: [BarCell] = []
 
-        if cfg.showCPU {
-            let color: NSColor? = snap.cpuPercent >= 88 ? .systemRed : (snap.cpuPercent >= 72 ? .systemOrange : nil)
-            cells.append(BarCell(label: "CPU", value: "\(snap.cpuPercent)%", alertColor: color))
-        }
-        if cfg.showMemory {
-            let color: NSColor? = snap.memoryPercent >= 88 ? .systemRed : (snap.memoryPercent >= 78 ? .systemOrange : nil)
-            cells.append(BarCell(label: "MEM", value: "\(snap.memoryPercent)%", alertColor: color))
-        }
-        if cfg.showTemperature, let temp = snap.temperatureCelsius {
-            let t = Int(temp.rounded())
-            let color: NSColor? = t >= 85 ? .systemRed : (t >= 72 ? .systemOrange : nil)
-            cells.append(BarCell(label: "TMP", value: "\(t)°", alertColor: color))
-        }
-        if cfg.showFan, let rpm = snap.fanRPM {
-            let text = snap.fanIsManual ? "M\(MetricFormatters.formatRPM(rpm))" : MetricFormatters.formatRPM(rpm)
-            cells.append(BarCell(label: "FAN", value: text, alertColor: snap.fanIsManual ? .systemOrange : nil))
-        }
-        if cfg.showBattery, let batPct = snap.batteryPercent {
-            let primaryPct = snap.batteryExternalConnected ? "⚡\(batPct)%" : "\(batPct)%"
-            let secondaryPower: String
-            if snap.batteryIsCharging {
-                let w = snap.batteryPowerWatts > 0.2 ? snap.batteryPowerWatts : snap.systemPowerInWatts
-                secondaryPower = MetricFormatters.formatWatts(w, signed: true)
-            } else if snap.batteryExternalConnected {
-                secondaryPower = snap.systemPowerInWatts > 0.2 ? MetricFormatters.formatWatts(snap.systemPowerInWatts) : "BAT"
-            } else {
-                secondaryPower = MetricFormatters.formatWatts(snap.batteryPowerWatts, signed: true)
+        for kind in cfg.metricOrder where cfg.isEnabled(kind) {
+            switch kind {
+            case .cpu:
+                let color: NSColor? = snap.cpuPercent >= 88 ? .systemRed : (snap.cpuPercent >= 72 ? .systemOrange : nil)
+                cells.append(BarCell(label: "CPU", value: "\(snap.cpuPercent)%", alertColor: color))
+            case .memory:
+                let color: NSColor? = snap.memoryPercent >= 88 ? .systemRed : (snap.memoryPercent >= 78 ? .systemOrange : nil)
+                cells.append(BarCell(label: "MEM", value: "\(snap.memoryPercent)%", alertColor: color))
+            case .temperature:
+                if let temp = snap.temperatureCelsius {
+                    let t = Int(temp.rounded())
+                    let color: NSColor? = t >= 85 ? .systemRed : (t >= 72 ? .systemOrange : nil)
+                    cells.append(BarCell(label: "TMP", value: "\(t)°", alertColor: color))
+                }
+            case .fan:
+                if let rpm = snap.fanRPM {
+                    let text = snap.fanIsManual ? "M\(MetricFormatters.formatRPM(rpm))" : MetricFormatters.formatRPM(rpm)
+                    cells.append(BarCell(label: "FAN", value: text, alertColor: snap.fanIsManual ? .systemOrange : nil))
+                }
+            case .battery:
+                if let batPct = snap.batteryPercent {
+                    let fillColor: NSColor? = snap.batteryIsCharging
+                        ? .systemGreen
+                        : (batPct <= 10 ? .systemRed : (batPct <= 20 ? .systemOrange : nil))
+                    let textColor: NSColor? = batPct <= 10 ? .systemRed : (batPct <= 20 ? .systemOrange : nil)
+                    cells.append(BarCell(
+                        label: "",
+                        value: "\(batPct)%",
+                        alertColor: textColor,
+                        batteryGraphic: BatteryGraphic(
+                            percent: batPct,
+                            isCharging: snap.batteryIsCharging,
+                            externalConnected: snap.batteryExternalConnected,
+                            fillColor: fillColor
+                        )
+                    ))
+                }
+            case .gpu:
+                if let gpu = snap.gpuPercent {
+                    let color: NSColor? = gpu >= 88 ? .systemRed : (gpu >= 72 ? .systemOrange : nil)
+                    cells.append(BarCell(label: "GPU", value: "\(gpu)%", alertColor: color))
+                }
+            case .disk:
+                let color: NSColor? = snap.diskUsedPercent >= 92 ? .systemRed : (snap.diskUsedPercent >= 82 ? .systemOrange : nil)
+                cells.append(BarCell(label: "DSK", value: "\(snap.diskUsedPercent)%", alertColor: color))
+            case .network:
+                cells.append(BarCell(label: "NET", value: "↓\(MetricFormatters.formatRate(snap.netDownBytesPerSec))", alertColor: nil))
             }
-            let color: NSColor? = snap.batteryIsCharging
-                ? .systemGreen
-                : (batPct <= 10 ? .systemRed : (batPct <= 20 ? .systemOrange : nil))
-            cells.append(BarCell(
-                label: secondaryPower,
-                value: primaryPct,
-                alertColor: color,
-                valueFirstInSingleLine: true
-            ))
-        }
-        if cfg.showGPU, let gpu = snap.gpuPercent {
-            let color: NSColor? = gpu >= 88 ? .systemRed : (gpu >= 72 ? .systemOrange : nil)
-            cells.append(BarCell(label: "GPU", value: "\(gpu)%", alertColor: color))
-        }
-        if cfg.showDisk {
-            let color: NSColor? = snap.diskUsedPercent >= 92 ? .systemRed : (snap.diskUsedPercent >= 82 ? .systemOrange : nil)
-            cells.append(BarCell(label: "DSK", value: "\(snap.diskUsedPercent)%", alertColor: color))
-        }
-        if cfg.showNetwork {
-            cells.append(BarCell(label: "NET", value: "↓\(MetricFormatters.formatRate(snap.netDownBytesPerSec))", alertColor: nil))
         }
 
         if cells.isEmpty {
@@ -556,45 +673,233 @@ final class SystemStatusMenuController: NSObject, NSPopoverDelegate {
         return cells
     }
 
+    private func batteryIconSize(for graphic: BatteryGraphic) -> NSSize {
+        let baseWidth: CGFloat = 32.6
+        let boltExtra: CGFloat = (graphic.isCharging || graphic.externalConnected) ? 7.0 : 0
+        return NSSize(width: ceil(baseWidth + boltExtra), height: 14.5)
+    }
+
+    private func drawBatteryIcon(
+        in rect: NSRect,
+        graphic: BatteryGraphic,
+        strokeColor: NSColor,
+        defaultFillColor: NSColor,
+        isTemplate: Bool,
+        isDarkAppearance: Bool
+    ) {
+        if let cg = NSGraphicsContext.current?.cgContext {
+            cg.setShouldAntialias(true)
+            cg.setAllowsAntialiasing(true)
+            cg.setShouldSmoothFonts(true)
+            cg.setShouldSubpixelPositionFonts(true)
+        }
+
+        let hasBolt = graphic.isCharging || graphic.externalConnected
+        let boltExtra: CGFloat = hasBolt ? 7.0 : 0
+        let capWidth: CGFloat = 1.8
+        let capGap: CGFloat = 0.8
+        let bodyWidth = rect.width - boltExtra - capWidth - capGap
+        let bodyRect = NSRect(x: rect.minX, y: rect.minY, width: bodyWidth, height: rect.height)
+
+        // Subtle inner capsule backdrop
+        let shellInset = bodyRect.insetBy(dx: 0.5, dy: 0.5)
+        let shellPath = NSBezierPath(roundedRect: shellInset, xRadius: 3.8, yRadius: 3.8)
+        strokeColor.withAlphaComponent(0.15).setFill()
+        shellPath.fill()
+
+        // Crisp 1pt outer shell border
+        shellPath.lineWidth = 1.0
+        strokeColor.withAlphaComponent(0.86).setStroke()
+        shellPath.stroke()
+
+        // Positive terminal nub on right side (right-rounded D-cap)
+        let capHeight: CGFloat = 5.0
+        let capRect = NSRect(
+            x: bodyRect.maxX + capGap,
+            y: bodyRect.midY - capHeight / 2,
+            width: capWidth,
+            height: capHeight
+        )
+        let capPath = NSBezierPath(roundedRect: capRect, xRadius: 0.9, yRadius: 0.9)
+        strokeColor.withAlphaComponent(0.82).setFill()
+        capPath.fill()
+
+        // Proportional inner charge bar clipped cleanly to concentric inner squircle
+        let innerRect = bodyRect.insetBy(dx: 1.5, dy: 1.5)
+        let innerClip = NSBezierPath(roundedRect: innerRect, xRadius: 2.4, yRadius: 2.4)
+        let ratio = CGFloat(max(0, min(100, graphic.percent))) / 100.0
+        let fillWidth = ratio > 0 ? max(2.2, innerRect.width * ratio) : 0
+        let fillRect = NSRect(x: innerRect.minX, y: innerRect.minY, width: fillWidth, height: innerRect.height)
+
+        if fillWidth > 0 {
+            NSGraphicsContext.saveGraphicsState()
+            innerClip.addClip()
+            (graphic.fillColor ?? defaultFillColor).setFill()
+            NSBezierPath(rect: fillRect).fill()
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // Optically centered bold percentage digits (capHeight-aligned, two-pass clipped)
+        let numStr = "\(graphic.percent)" as NSString
+        let fontSize: CGFloat = graphic.percent >= 100 ? 9.0 : 10.5
+        let numFont = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
+        let numSize = numStr.size(withAttributes: [.font: numFont])
+        let tx = bodyRect.minX + (bodyRect.width - numSize.width) / 2.0
+        let ty = bodyRect.midY - numFont.capHeight / 2.0 + numFont.descender
+
+        // Pass 1: unfilled region (right of charge bar)
+        let unfilledX = fillRect.maxX
+        if unfilledX < bodyRect.maxX {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: NSRect(
+                x: unfilledX,
+                y: bodyRect.minY,
+                width: bodyRect.maxX - unfilledX,
+                height: bodyRect.height
+            )).addClip()
+            numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
+                .font: numFont,
+                .foregroundColor: strokeColor
+            ])
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // Pass 2: filled region (inside charge bar)
+        if fillWidth > 0 {
+            NSGraphicsContext.saveGraphicsState()
+            NSBezierPath(rect: NSRect(
+                x: bodyRect.minX,
+                y: bodyRect.minY,
+                width: fillRect.maxX - bodyRect.minX,
+                height: bodyRect.height
+            )).addClip()
+            if graphic.fillColor != nil {
+                numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
+                    .font: numFont,
+                    .foregroundColor: NSColor.white
+                ])
+            } else if isTemplate {
+                NSGraphicsContext.current?.compositingOperation = .destinationOut
+                numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
+                    .font: numFont,
+                    .foregroundColor: NSColor.black
+                ])
+            } else {
+                let contrastColor: NSColor = isDarkAppearance ? .black : .white
+                numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
+                    .font: numFont,
+                    .foregroundColor: contrastColor
+                ])
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // Refined slender lightning bolt right next to the positive cap
+        if hasBolt {
+            let cx = capRect.maxX + 3.6
+            let cy = bodyRect.midY
+            let h: CGFloat = 11.5
+            let w: CGFloat = 5.4
+            let bolt = NSBezierPath()
+            bolt.move(to: NSPoint(x: cx + w * 0.14, y: cy + h * 0.50))
+            bolt.line(to: NSPoint(x: cx - w * 0.48, y: cy - h * 0.04))
+            bolt.line(to: NSPoint(x: cx + w * 0.02, y: cy - h * 0.04))
+            bolt.line(to: NSPoint(x: cx - w * 0.16, y: cy - h * 0.50))
+            bolt.line(to: NSPoint(x: cx + w * 0.48, y: cy + h * 0.06))
+            bolt.line(to: NSPoint(x: cx - w * 0.02, y: cy + h * 0.06))
+            bolt.close()
+            (graphic.fillColor ?? strokeColor).setFill()
+            bolt.fill()
+        }
+    }
+
     private func renderMenuBar() {
         guard let btn = statusItem.button else { return }
         let cells = activeCells()
         let stacked = SystemMonitorStore.shared.config.stackedMenuBar
+        let hasColor = cells.contains { $0.alertColor != nil || $0.batteryGraphic?.fillColor != nil }
+        let isTemplate = !hasColor
+        let appearance = btn.effectiveAppearance
+        let isDarkAppearance = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        btn.attributedTitle = NSAttributedString()
+        btn.title = ""
 
         if !stacked {
-            btn.image = nil
-            let result = NSMutableAttributedString()
-            let normalFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+            // Native Retina vector drawingHandler (renders at exact display backingScaleFactor: 2x / 3x)
+            let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
             let labelFont = NSFont.systemFont(ofSize: 9.5, weight: .medium)
+            let spacing: CGFloat = 8
+            let hPad: CGFloat = 3
+            let height: CGFloat = 22
 
-            for (idx, cell) in cells.enumerated() {
-                if idx > 0 {
-                    result.append(NSAttributedString(string: "  ", attributes: [.font: normalFont]))
-                }
-                var valAttrs: [NSAttributedString.Key: Any] = [.font: normalFont]
-                if let c = cell.alertColor {
-                    valAttrs[.foregroundColor] = c
-                }
-                let lblAttrs: [NSAttributedString.Key: Any] = [
-                    .font: labelFont,
-                    .foregroundColor: NSColor.secondaryLabelColor
-                ]
-                if cell.valueFirstInSingleLine {
-                    result.append(NSAttributedString(string: cell.value, attributes: valAttrs))
-                    result.append(NSAttributedString(string: " \(cell.label)", attributes: lblAttrs))
+            var widths: [CGFloat] = []
+            for cell in cells {
+                if let bat = cell.batteryGraphic {
+                    widths.append(batteryIconSize(for: bat).width)
                 } else {
-                    result.append(NSAttributedString(string: "\(cell.label) ", attributes: lblAttrs))
-                    result.append(NSAttributedString(string: cell.value, attributes: valAttrs))
+                    let lw = ("\(cell.label) " as NSString).size(withAttributes: [.font: labelFont]).width
+                    let vw = (cell.value as NSString).size(withAttributes: [.font: valueFont]).width
+                    widths.append(ceil(lw + vw))
                 }
             }
-            btn.attributedTitle = result
-            statusItem.length = NSStatusItem.variableLength
+            let totalWidth = hPad * 2 + widths.reduce(0, +) + spacing * CGFloat(max(0, cells.count - 1))
+
+            let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { [weak self] _ in
+                guard let self else { return false }
+                appearance.performAsCurrentDrawingAppearance {
+                    let primaryColor: NSColor = hasColor ? .labelColor : .black
+                    let secondaryColor: NSColor = hasColor ? .secondaryLabelColor : NSColor.black.withAlphaComponent(0.65)
+
+                    var x = hPad
+                    for (idx, cell) in cells.enumerated() {
+                        if let bat = cell.batteryGraphic {
+                            let bSize = self.batteryIconSize(for: bat)
+                            let iconRect = NSRect(
+                                x: x,
+                                y: (height - bSize.height) / 2.0,
+                                width: bSize.width,
+                                height: bSize.height
+                            )
+                            self.drawBatteryIcon(
+                                in: iconRect,
+                                graphic: bat,
+                                strokeColor: primaryColor,
+                                defaultFillColor: primaryColor,
+                                isTemplate: isTemplate,
+                                isDarkAppearance: isDarkAppearance
+                            )
+                        } else {
+                            let valAttr: [NSAttributedString.Key: Any] = [
+                                .font: valueFont,
+                                .foregroundColor: cell.alertColor ?? primaryColor
+                            ]
+                            let vSize = (cell.value as NSString).size(withAttributes: valAttr)
+                            let vy = (height - vSize.height) / 2.0
+
+                            let lblAttr: [NSAttributedString.Key: Any] = [
+                                .font: labelFont,
+                                .foregroundColor: secondaryColor
+                            ]
+                            let lblStr = "\(cell.label) " as NSString
+                            let lSize = lblStr.size(withAttributes: lblAttr)
+                            let ly = (height - lSize.height) / 2.0
+                            lblStr.draw(at: NSPoint(x: x, y: ly), withAttributes: lblAttr)
+                            (cell.value as NSString).draw(at: NSPoint(x: x + lSize.width, y: vy), withAttributes: valAttr)
+                        }
+                        x += widths[idx] + spacing
+                    }
+                }
+                return true
+            }
+
+            image.isTemplate = isTemplate
+            btn.image = image
+            statusItem.length = totalWidth
             return
         }
 
-        // Stacked 2-row compact Retina image (top: tiny label, bottom: bold monospaced value)
-        btn.attributedTitle = NSAttributedString()
-        btn.title = ""
+        // Stacked 2-row compact Retina vector drawingHandler (2x/3x native crispness)
         let labelFont = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
         let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .semibold)
         let spacing: CGFloat = 7
@@ -602,48 +907,65 @@ final class SystemStatusMenuController: NSObject, NSPopoverDelegate {
 
         var colWidths: [CGFloat] = []
         for cell in cells {
-            let lw = (cell.label as NSString).size(withAttributes: [.font: labelFont]).width
-            let vw = (cell.value as NSString).size(withAttributes: [.font: valueFont]).width
-            colWidths.append(ceil(max(lw, vw)))
+            if let bat = cell.batteryGraphic {
+                colWidths.append(batteryIconSize(for: bat).width)
+            } else {
+                let lw = (cell.label as NSString).size(withAttributes: [.font: labelFont]).width
+                let vw = (cell.value as NSString).size(withAttributes: [.font: valueFont]).width
+                colWidths.append(ceil(max(lw, vw)))
+            }
         }
         let totalWidth = hPad * 2 + colWidths.reduce(0, +) + spacing * CGFloat(max(0, cells.count - 1))
         let height: CGFloat = 22
 
-        let hasAlertColor = cells.contains { $0.alertColor != nil }
-        let image = NSImage(size: NSSize(width: totalWidth, height: height))
+        let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { [weak self] _ in
+            guard let self else { return false }
+            appearance.performAsCurrentDrawingAppearance {
+                let primaryColor: NSColor = hasColor ? .labelColor : .black
+                let secondaryColor: NSColor = hasColor ? .secondaryLabelColor : NSColor.black.withAlphaComponent(0.65)
 
-        btn.effectiveAppearance.performAsCurrentDrawingAppearance {
-            image.lockFocus()
-            let primaryColor: NSColor = hasAlertColor ? .labelColor : .black
-            let secondaryColor: NSColor = hasAlertColor ? .secondaryLabelColor : NSColor.black.withAlphaComponent(0.65)
+                var x = hPad
+                for (idx, cell) in cells.enumerated() {
+                    let cw = colWidths[idx]
 
-            var x = hPad
-            for (idx, cell) in cells.enumerated() {
-                let cw = colWidths[idx]
+                    if let bat = cell.batteryGraphic {
+                        let bSize = self.batteryIconSize(for: bat)
+                        let bx = x + (cw - bSize.width) / 2.0
+                        let by = (height - bSize.height) / 2.0
+                        let iconRect = NSRect(x: bx, y: by, width: bSize.width, height: bSize.height)
+                        self.drawBatteryIcon(
+                            in: iconRect,
+                            graphic: bat,
+                            strokeColor: primaryColor,
+                            defaultFillColor: primaryColor,
+                            isTemplate: isTemplate,
+                            isDarkAppearance: isDarkAppearance
+                        )
+                    } else {
+                        let labelAttr: [NSAttributedString.Key: Any] = [
+                            .font: labelFont,
+                            .foregroundColor: secondaryColor
+                        ]
+                        let lSize = (cell.label as NSString).size(withAttributes: labelAttr)
+                        let lx = x + (cw - lSize.width) / 2.0
+                        (cell.label as NSString).draw(at: NSPoint(x: lx, y: 11.5), withAttributes: labelAttr)
 
-                let labelAttr: [NSAttributedString.Key: Any] = [
-                    .font: labelFont,
-                    .foregroundColor: secondaryColor
-                ]
-                let lSize = (cell.label as NSString).size(withAttributes: labelAttr)
-                let lx = x + (cw - lSize.width) / 2
-                (cell.label as NSString).draw(at: NSPoint(x: lx, y: 11.5), withAttributes: labelAttr)
+                        let valueAttr: [NSAttributedString.Key: Any] = [
+                            .font: valueFont,
+                            .foregroundColor: cell.alertColor ?? primaryColor
+                        ]
+                        let vSize = (cell.value as NSString).size(withAttributes: valueAttr)
+                        let vx = x + (cw - vSize.width) / 2.0
+                        (cell.value as NSString).draw(at: NSPoint(x: vx, y: 1.0), withAttributes: valueAttr)
+                    }
 
-                let valueAttr: [NSAttributedString.Key: Any] = [
-                    .font: valueFont,
-                    .foregroundColor: cell.alertColor ?? primaryColor
-                ]
-                let vSize = (cell.value as NSString).size(withAttributes: valueAttr)
-                let vx = x + (cw - vSize.width) / 2
-                (cell.value as NSString).draw(at: NSPoint(x: vx, y: 1.0), withAttributes: valueAttr)
-
-                x += cw + spacing
+                    x += cw + spacing
+                }
             }
-            image.unlockFocus()
+            return true
         }
 
-        // Template mode adapts automatically to light/dark menu bars when no warning color is active
-        image.isTemplate = !hasAlertColor
+        image.isTemplate = isTemplate
         btn.image = image
         statusItem.length = totalWidth
     }
@@ -658,11 +980,11 @@ final class SystemStatusMenuController: NSObject, NSPopoverDelegate {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if popover.isShown {
+        if panel.isShown {
             closePopover()
             return
         }
-        if now - lastGlobalCloseTime < 0.08 { return }
+        if now - panel.lastGlobalCloseTime < 0.08 { return }
         openPopover()
     }
 
@@ -703,50 +1025,29 @@ final class SystemStatusMenuController: NSObject, NSPopoverDelegate {
         }
     }
 
-    private func updatePopoverSize() {
+    private func fittedSize() -> NSSize {
         hosting.view.layoutSubtreeIfNeeded()
         let fitted = hosting.sizeThatFits(in: NSSize(width: 316, height: 900))
-        let size = NSSize(width: 316, height: max(280, ceil(fitted.height)))
-        hosting.view.frame.size = size
-        popover.contentSize = size
+        return NSSize(width: 316, height: max(280, ceil(fitted.height)))
+    }
+
+    private func updatePopoverSize() {
+        panel.updateSize(fittedSize())
     }
 
     private func openPopover() {
         guard let btn = statusItem.button else { return }
         onWillOpen?()
-        updatePopoverSize()
-
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        panel.show(relativeTo: btn, size: fittedSize())
 
         DispatchQueue.main.async { [weak self] in
             SystemMonitorStore.shared.isPopoverOpen = true
             self?.updatePopoverSize()
         }
-
-        stopMonitor()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self = self, self.popover.isShown else { return }
-            self.globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                self?.lastGlobalCloseTime = ProcessInfo.processInfo.systemUptime
-                self?.closePopover()
-            }
-        }
     }
 
     func closePopover() {
-        stopMonitor()
         SystemMonitorStore.shared.isPopoverOpen = false
-        if popover.isShown { popover.performClose(nil) }
+        panel.closePanel()
     }
-
-    private func stopMonitor() {
-        if let m = globalMonitor {
-            NSEvent.removeMonitor(m)
-            globalMonitor = nil
-        }
-    }
-
-    func popoverShouldDetach(_ popover: NSPopover) -> Bool { false }
 }

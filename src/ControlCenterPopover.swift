@@ -52,6 +52,8 @@ final class ControlCenterModel: ObservableObject {
 struct ControlCenterView: View {
     @ObservedObject var model: ControlCenterModel
     @ObservedObject var updater = UpdateManager.shared
+    @ObservedObject var hotKeys = GlobalHotKeyManager.shared
+    @State private var showHotKeysDrawer = false
     var onClosePopover: () -> Void
     var onSizeMayChange: () -> Void = {}
 
@@ -309,6 +311,70 @@ struct ControlCenterView: View {
                 .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
             }
 
+            // 3.5 Global Hotkeys Drawer (Zero Accessibility permission)
+            VStack(spacing: 6) {
+                Button {
+                    showHotKeysDrawer.toggle()
+                    DispatchQueue.main.async { onSizeMayChange() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "command")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        Text("全局快捷键（免辅助功能权限）")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Image(systemName: showHotKeysDrawer ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if showHotKeysDrawer {
+                    VStack(spacing: 6) {
+                        ForEach(GlobalHotKeyAction.allCases) { action in
+                            let binding = hotKeys.config.binding(for: action)
+                            HStack(spacing: 6) {
+                                Toggle(action.title, isOn: Binding(
+                                    get: { binding.enabled },
+                                    set: { hotKeys.setEnabled($0, for: action) }
+                                ))
+                                .toggleStyle(.switch)
+                                .controlSize(.mini)
+                                .font(.system(size: 11))
+
+                                Spacer()
+
+                                if let err = hotKeys.conflicts[action] {
+                                    Text(err)
+                                        .font(.system(size: 9.5))
+                                        .foregroundColor(.orange)
+                                }
+
+                                Picker("", selection: Binding(
+                                    get: { binding.combo },
+                                    set: { hotKeys.setCombo($0, for: action) }
+                                )) {
+                                    ForEach(action.presetCombos, id: \.self) { combo in
+                                        Text(combo.displayLabel).tag(combo)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .controlSize(.mini)
+                                .labelsHidden()
+                                .frame(width: 78)
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+
             // 4. Footer: Version / Auto-Update, Mini Launchpad & Quit
             HStack(spacing: 8) {
                 switch updater.state {
@@ -437,28 +503,23 @@ struct ControlCenterView: View {
     }
 }
 
-final class ControlCenterMenuController: NSObject, NSPopoverDelegate {
+final class ControlCenterMenuController: NSObject {
     private let statusItem: NSStatusItem
-    private let popover: NSPopover
+    private let panel: GlassPopoverPanel
     private let hosting: NSHostingController<ControlCenterView>
     private let model = ControlCenterModel()
-    private var globalMonitor: Any?
-    private var lastGlobalCloseTime: TimeInterval = 0
+    private var scrollMonitor: Any?
     var onWillOpen: (() -> Void)?
 
     override init() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = "com.local.mackit.controlcenter"
 
-        popover = NSPopover()
-        popover.behavior = .applicationDefined
-        popover.animates = false
-
         // Temporary placeholder; replaced right after super.init()
         hosting = NSHostingController(rootView: ControlCenterView(model: model, onClosePopover: {}))
+        panel = GlassPopoverPanel(contentViewController: hosting)
 
         super.init()
-        popover.delegate = self
 
         model.refresh()
         hosting.rootView = ControlCenterView(
@@ -466,13 +527,29 @@ final class ControlCenterMenuController: NSObject, NSPopoverDelegate {
             onClosePopover: { [weak self] in self?.closePopover() },
             onSizeMayChange: { [weak self] in self?.updatePopoverSize() }
         )
-        popover.contentViewController = hosting
         updatePopoverSize()
 
         if let btn = statusItem.button {
             btn.target = self
             btn.action = #selector(handleClick)
             btn.sendAction(on: [.leftMouseDown])
+            btn.toolTip = "MacKit 控制中心（滚轮可快速调节主屏亮度）"
+        }
+
+        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+            guard let self, let btnWin = self.statusItem.button?.window, event.window === btnWin else {
+                return event
+            }
+            let dy = event.scrollingDeltaY
+            if abs(dy) > 0.1 {
+                let step = dy > 0 ? 4.0 : -4.0
+                _ = HardwareControl.shared.adjustPrimaryBrightness(delta: step)
+                if self.panel.isShown {
+                    self.model.displays = HardwareControl.shared.listDisplays()
+                }
+                return nil
+            }
+            return event
         }
 
         HardwareControl.shared.onCaffeinateChanged = { [weak self] active in
@@ -492,31 +569,28 @@ final class ControlCenterMenuController: NSObject, NSPopoverDelegate {
 
     @objc private func handleClick() {
         let now = ProcessInfo.processInfo.systemUptime
-        if popover.isShown {
+        if panel.isShown {
             closePopover()
             return
         }
-        // On macOS 27, MenuBarAgent delivers the click to globalMonitor a few ms before handleClick;
-        // avoid immediately reopening a popover that was just closed by clicking our own icon.
-        if now - lastGlobalCloseTime < 0.08 { return }
+        if now - panel.lastGlobalCloseTime < 0.08 { return }
         openPopover()
     }
 
-    private func updatePopoverSize() {
+    private func fittedSize() -> NSSize {
         hosting.view.layoutSubtreeIfNeeded()
         let fitted = hosting.sizeThatFits(in: NSSize(width: 332, height: 900))
-        let size = NSSize(width: 332, height: max(260, ceil(fitted.height)))
-        hosting.view.frame.size = size
-        popover.contentSize = size
+        return NSSize(width: 332, height: max(260, ceil(fitted.height)))
+    }
+
+    private func updatePopoverSize() {
+        panel.updateSize(fittedSize())
     }
 
     private func openPopover() {
         guard let btn = statusItem.button else { return }
         onWillOpen?()
-        updatePopoverSize()
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
-        popover.contentViewController?.view.window?.makeKey()
+        panel.show(relativeTo: btn, size: fittedSize())
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -526,28 +600,9 @@ final class ControlCenterMenuController: NSObject, NSPopoverDelegate {
             }
             self.updatePopoverSize()
         }
-
-        stopMonitor()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self = self, self.popover.isShown else { return }
-            self.globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                self?.lastGlobalCloseTime = ProcessInfo.processInfo.systemUptime
-                self?.closePopover()
-            }
-        }
     }
 
     func closePopover() {
-        stopMonitor()
-        if popover.isShown { popover.performClose(nil) }
+        panel.closePanel()
     }
-
-    private func stopMonitor() {
-        if let m = globalMonitor {
-            NSEvent.removeMonitor(m)
-            globalMonitor = nil
-        }
-    }
-
-    func popoverShouldDetach(_ popover: NSPopover) -> Bool { false }
 }

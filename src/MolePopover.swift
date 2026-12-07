@@ -132,6 +132,21 @@ final class MoleModel: ObservableObject {
     @Published var uninstallNeedsPassword: Bool = false
     @Published var uninstallWaitingConfirm: Bool = false
 
+    // Install & Update state
+    enum UpdateState: Equatable {
+        case idle
+        case checking
+        case upToDate
+        case available(String)
+        case upgrading
+        case failed(String)
+    }
+
+    @Published var isInstalling: Bool = false
+    @Published var installOutput: String = ""
+    @Published var installExitCode: Int32? = nil
+    @Published var updateState: UpdateState = .idle
+
     // Preferences
     @Published var preferredTerminal: MoleTerminalApp {
         didSet {
@@ -139,7 +154,9 @@ final class MoleModel: ObservableObject {
         }
     }
 
+    private let lastUpdateCheckKey = "MacKit.Mole.LastUpdateCheck.v1"
     private var activeProcess: Process?
+    private var installProcess: Process?
     private var uninstallProcess: Process?
     private var uninstallMasterFD: Int32 = -1
     private let bgQueue = DispatchQueue(label: "com.local.mackit.mole", qos: .userInitiated)
@@ -156,6 +173,12 @@ final class MoleModel: ObservableObject {
     }
 
     var isInstalled: Bool { binaryPath != nil }
+
+    var brewPath: String? {
+        ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"].first {
+            FileManager.default.isExecutableFile(atPath: $0)
+        }
+    }
 
     var availableTerminals: [MoleTerminalApp] {
         MoleTerminalApp.allCases.filter { $0.isInstalled }
@@ -199,8 +222,11 @@ final class MoleModel: ObservableObject {
         }
     }
 
-    func refreshVersion() {
-        guard let bin = binaryPath else { return }
+    func refreshVersion(completion: (() -> Void)? = nil) {
+        guard let bin = binaryPath else {
+            completion?()
+            return
+        }
         bgQueue.async { [weak self] in
             let out = self?.runSync(executable: bin, args: ["--version"]) ?? ""
             let parsed = out
@@ -211,6 +237,234 @@ final class MoleModel: ObservableObject {
             DispatchQueue.main.async {
                 if !parsed.isEmpty {
                     self?.version = parsed
+                }
+                completion?()
+            }
+        }
+    }
+
+    // MARK: - One-Click Install & Update Check / Upgrade
+
+    func installMole() {
+        guard !isInstalling else { return }
+        stopInstall()
+
+        let useBrew = brewPath
+        let cmdLine: String
+        if let brew = useBrew {
+            cmdLine = "\(brew) install mole"
+        } else {
+            cmdLine = "curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash"
+        }
+
+        DispatchQueue.main.async {
+            self.isInstalling = true
+            self.installExitCode = nil
+            self.installOutput = useBrew != nil
+                ? "正在通过 Homebrew 安装 Mole (brew install mole)…\n"
+                : "未检测到 Homebrew，正在通过官方脚本安装 Mole…\n"
+        }
+
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            proc.arguments = ["-lc", cmdLine]
+
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + (env["PATH"] ?? "")
+            env["NO_COLOR"] = "1"
+            env["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+            proc.environment = env
+
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            self.installProcess = proc
+
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                let cleaned = Self.stripANSI(chunk)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.installOutput += cleaned
+                    if self.installOutput.count > 16_000 {
+                        self.installOutput = String(self.installOutput.suffix(12_000))
+                    }
+                }
+            }
+
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+            } catch {
+                DispatchQueue.main.async {
+                    self.installOutput += "\n安装启动失败：\(error.localizedDescription)"
+                }
+            }
+
+            pipe.fileHandleForReading.readabilityHandler = nil
+            let code = proc.terminationStatus
+            self.installProcess = nil
+
+            DispatchQueue.main.async {
+                self.isInstalling = false
+                self.installExitCode = code
+                if code == 0 {
+                    self.installOutput += "\n安装完成，正在刷新 Mole 状态…"
+                    self.refreshAll()
+                }
+            }
+        }
+    }
+
+    func stopInstall() {
+        if let proc = installProcess, proc.isRunning {
+            proc.terminate()
+        }
+        installProcess = nil
+        if Thread.isMainThread {
+            isInstalling = false
+        } else {
+            DispatchQueue.main.async { self.isInstalling = false }
+        }
+    }
+
+    func installMoleInTerminal() {
+        let cmd = brewPath != nil
+            ? "brew install mole"
+            : "curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash"
+        runRawInTerminal(cmd)
+    }
+
+    func checkForMoleUpdateIfDue() {
+        guard isInstalled else { return }
+        let last = UserDefaults.standard.double(forKey: lastUpdateCheckKey)
+        if Date().timeIntervalSince1970 - last >= 6 * 3600 {
+            checkForMoleUpdate(manual: false)
+        }
+    }
+
+    func checkForMoleUpdate(manual: Bool) {
+        guard isInstalled else { return }
+        if case .checking = updateState { return }
+        if case .upgrading = updateState { return }
+
+        if manual {
+            updateState = .checking
+        }
+
+        let performCheck = { [weak self] in
+            guard let self else { return }
+            guard let url = URL(string: "https://api.github.com/repos/tw93/Mole/releases/latest") else { return }
+            var req = URLRequest(url: url, timeoutInterval: 10)
+            req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            req.setValue("MacKit", forHTTPHeaderField: "User-Agent")
+
+            URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+                guard let self else { return }
+                DispatchQueue.main.async {
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: self.lastUpdateCheckKey)
+                    if let error {
+                        if manual { self.updateState = .failed("检查失败：\(error.localizedDescription)") }
+                        return
+                    }
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        if manual { self.updateState = .failed("检查失败 (HTTP \(http.statusCode))") }
+                        return
+                    }
+                    guard let data,
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let tagName = json["tag_name"] as? String else {
+                        if manual { self.updateState = .failed("无法解析版本信息") }
+                        return
+                    }
+
+                    let remoteVer = tagName.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                    let localVer = self.version.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                    if localVer.isEmpty || UpdateManager.isVersion(remoteVer, newerThan: localVer) {
+                        self.updateState = .available(remoteVer)
+                    } else {
+                        self.updateState = .upToDate
+                    }
+                }
+            }.resume()
+        }
+
+        if version.isEmpty {
+            refreshVersion { performCheck() }
+        } else {
+            performCheck()
+        }
+    }
+
+    func upgradeMole() {
+        guard let bin = binaryPath else { return }
+        if case .upgrading = updateState { return }
+        stopPreview()
+
+        DispatchQueue.main.async {
+            self.updateState = .upgrading
+            self.isRunningPreview = true
+            self.previewTitle = "升级 Mole"
+            self.previewCommand = "mo update"
+            self.previewFollowUpCommand = nil
+            self.previewOutput = "正在升级 Mole 到最新版本…\n"
+            self.previewExitCode = nil
+        }
+
+        bgQueue.async { [weak self] in
+            guard let self else { return }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: bin)
+            proc.arguments = ["update"]
+
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + (env["PATH"] ?? "")
+            env["NO_COLOR"] = "1"
+            proc.environment = env
+
+            let pipe = Pipe()
+            proc.standardOutput = pipe
+            proc.standardError = pipe
+            self.activeProcess = proc
+
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8) else { return }
+                let cleaned = Self.stripANSI(chunk)
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.previewOutput += cleaned
+                    if self.previewOutput.count > 24_000 {
+                        self.previewOutput = String(self.previewOutput.suffix(20_000))
+                    }
+                }
+            }
+
+            do {
+                try proc.run()
+                proc.waitUntilExit()
+            } catch {
+                DispatchQueue.main.async {
+                    self.previewOutput += "\n升级失败：\(error.localizedDescription)"
+                }
+            }
+
+            pipe.fileHandleForReading.readabilityHandler = nil
+            let code = proc.terminationStatus
+            self.activeProcess = nil
+
+            DispatchQueue.main.async {
+                self.isRunningPreview = false
+                self.previewExitCode = code
+                if code == 0 {
+                    self.refreshVersion {
+                        self.updateState = .upToDate
+                    }
+                } else {
+                    self.updateState = .failed("升级失败 (exit \(code))")
                 }
             }
         }
@@ -667,6 +921,10 @@ final class MoleModel: ObservableObject {
     func runInTerminal(_ subcommand: String) {
         let bin = binaryPath ?? "mo"
         let fullCmd = subcommand.isEmpty ? bin : "\(bin) \(subcommand)"
+        runRawInTerminal(fullCmd)
+    }
+
+    func runRawInTerminal(_ fullCmd: String) {
         let resolvedTerm = resolveTerminal()
         guard let scriptURL = writeCommandScript(fullCmd) else { return }
 
@@ -880,8 +1138,14 @@ struct MolePopoverView: View {
             if !model.isInstalled {
                 model.detectBinary()
             }
-            if model.version.isEmpty && model.isInstalled {
-                model.refreshVersion()
+            if model.isInstalled {
+                if model.version.isEmpty {
+                    model.refreshVersion {
+                        model.checkForMoleUpdateIfDue()
+                    }
+                } else {
+                    model.checkForMoleUpdateIfDue()
+                }
             }
         }
         .onChange(of: selectedTab) { tab in
@@ -891,6 +1155,18 @@ struct MolePopoverView: View {
             } else if tab == 2 {
                 model.refreshHistory()
             }
+            DispatchQueue.main.async { onSizeMayChange() }
+        }
+        .onChange(of: model.isInstalled) { _ in
+            DispatchQueue.main.async { onSizeMayChange() }
+        }
+        .onChange(of: model.isInstalling) { _ in
+            DispatchQueue.main.async { onSizeMayChange() }
+        }
+        .onChange(of: model.installOutput.isEmpty) { _ in
+            DispatchQueue.main.async { onSizeMayChange() }
+        }
+        .onChange(of: model.updateState) { _ in
             DispatchQueue.main.async { onSizeMayChange() }
         }
         .onChange(of: model.previewCommand) { _ in
@@ -948,6 +1224,27 @@ struct MolePopoverView: View {
             Spacer()
 
             if model.isInstalled {
+                if case let .available(newVer) = model.updateState {
+                    Button {
+                        selectedTab = 0
+                        model.upgradeMole()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 10))
+                            Text("升级 v\(newVer)")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3.5)
+                        .background(Color.green.opacity(0.2))
+                        .foregroundColor(.green)
+                        .cornerRadius(5)
+                    }
+                    .buttonStyle(.plain)
+                    .help("一键升级 Mole 至 v\(newVer)")
+                }
+
                 Button {
                     onClosePopover()
                     model.runInTerminal("")
@@ -973,31 +1270,63 @@ struct MolePopoverView: View {
 
     private var notInstalledView: some View {
         VStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle")
+            Image(systemName: model.isInstalling ? "arrow.down.circle" : "exclamationmark.triangle")
                 .font(.system(size: 24))
-                .foregroundColor(.orange)
-            Text("未检测到 Mole CLI")
+                .foregroundColor(model.isInstalling ? .accentColor : .orange)
+            Text(model.isInstalling ? "正在安装 Mole CLI…" : "未检测到 Mole CLI")
                 .font(.system(size: 12.5, weight: .semibold))
-            Text("请先通过 Homebrew 安装 Mole，安装完成后点击重新检测。")
+            Text(model.brewPath != nil
+                 ? "点击下方按钮将自动通过 Homebrew 一键安装 Mole，安装完成后自动生效。"
+                 : "未检测到 Homebrew，点击下方按钮将通过官方安装脚本一键安装 Mole。")
                 .font(.system(size: 11))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
 
             HStack(spacing: 8) {
-                Button(copiedInstallCmd ? "已复制命令" : "复制 brew install mole") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("brew install mole", forType: .string)
-                    copiedInstallCmd = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                        copiedInstallCmd = false
+                if model.isInstalling {
+                    Button {
+                        model.stopInstall()
+                    } label: {
+                        HStack(spacing: 4) {
+                            ProgressView().controlSize(.mini)
+                            Text("停止安装")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.red.opacity(0.18))
+                        .foregroundColor(.red)
+                        .cornerRadius(6)
                     }
+                    .buttonStyle(.plain)
+                } else {
+                    Button {
+                        model.installMole()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 11))
+                            Text("一键安装 Mole")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.22))
+                        .foregroundColor(.accentColor)
+                        .cornerRadius(6)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button("终端安装") {
+                    onClosePopover()
+                    model.installMoleInTerminal()
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(Color.accentColor.opacity(0.18))
-                .foregroundColor(.accentColor)
+                .background(Color.primary.opacity(0.08))
                 .cornerRadius(6)
 
                 Button("重新检测") {
@@ -1009,6 +1338,42 @@ struct MolePopoverView: View {
                 .padding(.vertical, 5)
                 .background(Color.primary.opacity(0.08))
                 .cornerRadius(6)
+            }
+
+            if !model.installOutput.isEmpty {
+                ScrollView {
+                    Text(model.installOutput)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 130)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Color.black.opacity(0.12)))
+            }
+
+            if let code = model.installExitCode, code != 0 {
+                HStack(spacing: 6) {
+                    Text("安装退出码 \(code)，可尝试「终端安装」或复制命令手动执行")
+                        .font(.system(size: 10))
+                        .foregroundColor(.orange)
+                    Spacer()
+                    Button(copiedInstallCmd ? "已复制" : "复制命令") {
+                        NSPasteboard.general.clearContents()
+                        let cmd = model.brewPath != nil
+                            ? "brew install mole"
+                            : "curl -fsSL https://raw.githubusercontent.com/tw93/mole/main/install.sh | bash"
+                        NSPasteboard.general.setString(cmd, forType: .string)
+                        copiedInstallCmd = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                            copiedInstallCmd = false
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.accentColor)
+                }
             }
         }
         .padding(14)
@@ -1806,37 +2171,107 @@ struct MolePopoverView: View {
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
 
-            // Update Mole button
-            HStack {
-                Button {
-                    selectedTab = 0
-                    model.runEmbedded(title: "更新 Mole", args: ["update"], followUpCommand: nil)
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
+            // Check update & Upgrade Mole bar
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    switch model.updateState {
+                    case .checking:
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在检查 Mole 更新…")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                    case .upgrading:
+                        HStack(spacing: 5) {
+                            ProgressView().controlSize(.mini)
+                            Text("正在升级 Mole…")
+                                .font(.system(size: 11))
+                                .foregroundColor(.accentColor)
+                        }
+                    case let .available(latest):
+                        Button {
+                            selectedTab = 0
+                            model.upgradeMole()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.system(size: 11))
+                                Text("升级至 v\(latest)")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.green.opacity(0.2))
+                            .foregroundColor(.green)
+                            .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                    case .upToDate:
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.green)
+                            Text("已是最新" + (model.version.isEmpty ? "" : " v\(model.version)"))
+                                .font(.system(size: 11))
+                                .foregroundColor(.green)
+                            Button("重查") {
+                                model.checkForMoleUpdate(manual: true)
+                            }
+                            .buttonStyle(.plain)
                             .font(.system(size: 10.5))
-                        Text("更新 Mole 到最新版")
-                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.secondary)
+                        }
+                    case let .failed(msg):
+                        Button {
+                            model.checkForMoleUpdate(manual: true)
+                        } label: {
+                            Text(msg)
+                                .font(.system(size: 10.5))
+                                .foregroundColor(.orange)
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                    case .idle:
+                        Button {
+                            model.checkForMoleUpdate(manual: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 10.5))
+                                Text("检查 Mole 更新")
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor.opacity(0.16))
+                            .foregroundColor(.accentColor)
+                            .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color.accentColor.opacity(0.16))
-                    .foregroundColor(.accentColor)
-                    .cornerRadius(6)
-                }
-                .buttonStyle(.plain)
 
-                Spacer()
+                    Spacer()
 
-                Button("官网") {
-                    onClosePopover()
-                    if let url = URL(string: "https://mole.fit") {
-                        NSWorkspace.shared.open(url)
+                    Button("直接升级") {
+                        selectedTab = 0
+                        model.upgradeMole()
                     }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .help("立即执行 mo update")
+
+                    Button("官网") {
+                        onClosePopover()
+                        if let url = URL(string: "https://mole.fit") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
             }
             .padding(.horizontal, 2)
         }

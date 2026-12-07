@@ -153,6 +153,42 @@ private final class SMCClient {
     }
 }
 
+let args = Array(CommandLine.arguments.dropFirst())
+let command = args.first ?? "status"
+
+// Handle powermode before AppleSMC fan checks so fanless Macs (e.g. MacBook Air) are also supported.
+if command == "powermode" {
+    guard args.count >= 2 else {
+        fputs("usage: mackit-fan-ctl powermode <low|auto|high>\n", stderr)
+        exit(64)
+    }
+    let modeArg = args[1].lowercased()
+    func runPmset(_ pmArgs: [String]) -> Int32 {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        p.arguments = pmArgs
+        try? p.run()
+        p.waitUntilExit()
+        return p.terminationStatus
+    }
+    switch modeArg {
+    case "low":
+        let rc = runPmset(["-a", "lowpowermode", "1"])
+        exit(rc)
+    case "auto":
+        let rc = runPmset(["-a", "lowpowermode", "0"])
+        _ = runPmset(["-a", "powermode", "0"])
+        exit(rc)
+    case "high":
+        _ = runPmset(["-a", "lowpowermode", "0"])
+        let rc = runPmset(["-a", "powermode", "2"])
+        exit(rc)
+    default:
+        fputs("usage: mackit-fan-ctl powermode <low|auto|high>\n", stderr)
+        exit(64)
+    }
+}
+
 guard let smc = SMCClient() else {
     fputs("error: failed to open AppleSMC\n", stderr)
     exit(1)
@@ -163,9 +199,6 @@ guard fanCount > 0 else {
     fputs("error: no fans detected\n", stderr)
     exit(1)
 }
-
-let args = Array(CommandLine.arguments.dropFirst())
-let command = args.first ?? "status"
 
 switch command {
 case "status":
@@ -229,6 +262,6 @@ case "max", "set":
     }
 
 default:
-    fputs("usage: mackit-fan-ctl [status|auto|max|set <rpm>]\n", stderr)
+    fputs("usage: mackit-fan-ctl [status|auto|max|set <rpm>|powermode <low|auto|high>]\n", stderr)
     exit(64)
 }
