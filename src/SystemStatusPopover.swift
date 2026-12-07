@@ -602,6 +602,7 @@ final class SystemStatusMenuController: NSObject {
         let isCharging: Bool
         let externalConnected: Bool
         let fillColor: NSColor?
+        let powerLabel: String
     }
 
     private struct BarCell {
@@ -638,10 +639,28 @@ final class SystemStatusMenuController: NSObject {
                 }
             case .battery:
                 if let batPct = snap.batteryPercent {
-                    let fillColor: NSColor? = snap.batteryIsCharging
-                        ? .systemGreen
-                        : (batPct <= 10 ? .systemRed : (batPct <= 20 ? .systemOrange : nil))
-                    let textColor: NSColor? = batPct <= 10 ? .systemRed : (batPct <= 20 ? .systemOrange : nil)
+                    let isLowPower = store.isLowPowerMode
+                    let fillColor: NSColor?
+                    if snap.batteryIsCharging || snap.batteryExternalConnected {
+                        fillColor = .systemGreen
+                    } else if isLowPower {
+                        fillColor = .systemYellow
+                    } else if batPct <= 20 {
+                        fillColor = .systemRed
+                    } else {
+                        fillColor = nil
+                    }
+                    let powerLabel: String
+                    if snap.batteryIsCharging {
+                        let w = snap.batteryPowerWatts > 0.4 ? snap.batteryPowerWatts : snap.systemPowerInWatts
+                        powerLabel = w >= 0.5 ? "\(Int(w.rounded()))W" : "CHG"
+                    } else if snap.batteryExternalConnected {
+                        powerLabel = snap.systemPowerInWatts >= 0.5 ? "\(Int(snap.systemPowerInWatts.rounded()))W" : "AC"
+                    } else {
+                        let w = abs(snap.batteryPowerWatts)
+                        powerLabel = w >= 0.5 ? "\(Int(w.rounded()))W" : "0W"
+                    }
+                    let textColor: NSColor? = (batPct <= 20 && !snap.batteryIsCharging && !snap.batteryExternalConnected) ? .systemRed : nil
                     cells.append(BarCell(
                         label: "",
                         value: "\(batPct)%",
@@ -650,7 +669,8 @@ final class SystemStatusMenuController: NSObject {
                             percent: batPct,
                             isCharging: snap.batteryIsCharging,
                             externalConnected: snap.batteryExternalConnected,
-                            fillColor: fillColor
+                            fillColor: fillColor,
+                            powerLabel: powerLabel
                         )
                     ))
                 }
@@ -674,9 +694,16 @@ final class SystemStatusMenuController: NSObject {
     }
 
     private func batteryIconSize(for graphic: BatteryGraphic) -> NSSize {
-        let baseWidth: CGFloat = 32.6
-        let boltExtra: CGFloat = (graphic.isCharging || graphic.externalConnected) ? 7.0 : 0
-        return NSSize(width: ceil(baseWidth + boltExtra), height: 14.5)
+        NSSize(width: 24.0, height: 24.0)
+    }
+
+    private func roundedMonospacedFont(size: CGFloat, weight: NSFont.Weight) -> NSFont {
+        let base = NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+        if let desc = base.fontDescriptor.withDesign(.rounded),
+           let rounded = NSFont(descriptor: desc, size: size) {
+            return rounded
+        }
+        return base
     }
 
     private func drawBatteryIcon(
@@ -694,122 +721,128 @@ final class SystemStatusMenuController: NSObject {
             cg.setShouldSubpixelPositionFonts(true)
         }
 
-        let hasBolt = graphic.isCharging || graphic.externalConnected
-        let boltExtra: CGFloat = hasBolt ? 7.0 : 0
-        let capWidth: CGFloat = 1.8
-        let capGap: CGFloat = 0.8
-        let bodyWidth = rect.width - boltExtra - capWidth - capGap
-        let bodyRect = NSRect(x: rect.minX, y: rect.minY, width: bodyWidth, height: rect.height)
-
-        // Subtle inner capsule backdrop
-        let shellInset = bodyRect.insetBy(dx: 0.5, dy: 0.5)
-        let shellPath = NSBezierPath(roundedRect: shellInset, xRadius: 3.8, yRadius: 3.8)
-        strokeColor.withAlphaComponent(0.15).setFill()
-        shellPath.fill()
-
-        // Crisp 1pt outer shell border
-        shellPath.lineWidth = 1.0
-        strokeColor.withAlphaComponent(0.86).setStroke()
-        shellPath.stroke()
-
-        // Positive terminal nub on right side (right-rounded D-cap)
-        let capHeight: CGFloat = 5.0
-        let capRect = NSRect(
-            x: bodyRect.maxX + capGap,
-            y: bodyRect.midY - capHeight / 2,
-            width: capWidth,
-            height: capHeight
-        )
-        let capPath = NSBezierPath(roundedRect: capRect, xRadius: 0.9, yRadius: 0.9)
-        strokeColor.withAlphaComponent(0.82).setFill()
-        capPath.fill()
-
-        // Proportional inner charge bar clipped cleanly to concentric inner squircle
-        let innerRect = bodyRect.insetBy(dx: 1.5, dy: 1.5)
-        let innerClip = NSBezierPath(roundedRect: innerRect, xRadius: 2.4, yRadius: 2.4)
+        // Dynamic-gap Status Trio ring: top & bottom arc gaps are computed from the actual
+        // measured ink width of the percentage and wattage strings so glyphs never touch the arcs.
+        let lineWidth: CGFloat = 2.1
+        let radius: CGFloat = 9.8
+        let center = NSPoint(x: rect.midX, y: rect.midY)
         let ratio = CGFloat(max(0, min(100, graphic.percent))) / 100.0
-        let fillWidth = ratio > 0 ? max(2.2, innerRect.width * ratio) : 0
-        let fillRect = NSRect(x: innerRect.minX, y: innerRect.minY, width: fillWidth, height: innerRect.height)
+        let activeColor = graphic.fillColor ?? defaultFillColor
+        let trackColor = strokeColor.withAlphaComponent(0.24)
 
-        if fillWidth > 0 {
-            NSGraphicsContext.saveGraphicsState()
-            innerClip.addClip()
-            (graphic.fillColor ?? defaultFillColor).setFill()
-            NSBezierPath(rect: fillRect).fill()
-            NSGraphicsContext.restoreGraphicsState()
-        }
-
-        // Optically centered bold percentage digits (capHeight-aligned, two-pass clipped)
+        // Prepare top percentage text
         let numStr = "\(graphic.percent)" as NSString
-        let fontSize: CGFloat = graphic.percent >= 100 ? 9.0 : 10.5
-        let numFont = NSFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .bold)
-        let numSize = numStr.size(withAttributes: [.font: numFont])
-        let tx = bodyRect.minX + (bodyRect.width - numSize.width) / 2.0
-        let ty = bodyRect.midY - numFont.capHeight / 2.0 + numFont.descender
+        let numFontSize: CGFloat = graphic.percent >= 100 ? 7.2 : 8.4
+        let numFont = roundedMonospacedFont(size: numFontSize, weight: .bold)
+        let numAttrs: [NSAttributedString.Key: Any] = [
+            .font: numFont,
+            .foregroundColor: strokeColor,
+            .kern: -0.35
+        ]
+        let numSize = numStr.size(withAttributes: numAttrs)
 
-        // Pass 1: unfilled region (right of charge bar)
-        let unfilledX = fillRect.maxX
-        if unfilledX < bodyRect.maxX {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: NSRect(
-                x: unfilledX,
-                y: bodyRect.minY,
-                width: bodyRect.maxX - unfilledX,
-                height: bodyRect.height
-            )).addClip()
-            numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
-                .font: numFont,
-                .foregroundColor: strokeColor
-            ])
-            NSGraphicsContext.restoreGraphicsState()
+        // Prepare bottom wattage text
+        let pwrStr = graphic.powerLabel as NSString
+        let pwrFontSize: CGFloat = graphic.powerLabel.count >= 4 ? 6.0 : 6.6
+        let pwrFont = roundedMonospacedFont(size: pwrFontSize, weight: .bold)
+        let pwrAttrs: [NSAttributedString.Key: Any] = [
+            .font: pwrFont,
+            .foregroundColor: strokeColor.withAlphaComponent(0.88),
+            .kern: -0.3
+        ]
+        let pwrSize = pwrStr.length > 0 ? pwrStr.size(withAttributes: pwrAttrs) : .zero
+
+        // Compute guaranteed non-overlapping half-gap angles from measured text widths
+        let clearance: CGFloat = 1.35
+        let topHalfChord = min(radius * 0.86, numSize.width / 2.0 + lineWidth / 2.0 + clearance)
+        let topHalfGap = asin(topHalfChord / radius) * 180.0 / .pi
+
+        let bottomHalfChord = pwrStr.length > 0
+            ? min(radius * 0.86, pwrSize.width / 2.0 + lineWidth / 2.0 + clearance)
+            : (radius * 0.55)
+        let bottomHalfGap = asin(bottomHalfChord / radius) * 180.0 / .pi
+
+        let leftStart: CGFloat = 270.0 - bottomHalfGap
+        let leftEnd: CGFloat = 90.0 + topHalfGap
+        let leftSpan: CGFloat = max(12.0, leftStart - leftEnd)
+
+        let rightStart: CGFloat = 90.0 - topHalfGap
+        let rightEnd: CGFloat = -90.0 + bottomHalfGap
+        let rightSpan: CGFloat = max(12.0, rightStart - rightEnd)
+
+        // 1. Background tracks (left + right arcs)
+        for (s, e) in [(leftStart, leftEnd), (rightStart, rightEnd)] {
+            let p = NSBezierPath()
+            p.appendArc(withCenter: center, radius: radius, startAngle: s, endAngle: e, clockwise: true)
+            p.lineWidth = lineWidth
+            p.lineCapStyle = .round
+            trackColor.setStroke()
+            p.stroke()
         }
 
-        // Pass 2: filled region (inside charge bar)
-        if fillWidth > 0 {
-            NSGraphicsContext.saveGraphicsState()
-            NSBezierPath(rect: NSRect(
-                x: bodyRect.minX,
-                y: bodyRect.minY,
-                width: fillRect.maxX - bodyRect.minX,
-                height: bodyRect.height
-            )).addClip()
-            if graphic.fillColor != nil {
-                numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
-                    .font: numFont,
-                    .foregroundColor: NSColor.white
-                ])
-            } else if isTemplate {
-                NSGraphicsContext.current?.compositingOperation = .destinationOut
-                numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
-                    .font: numFont,
-                    .foregroundColor: NSColor.black
-                ])
-            } else {
-                let contrastColor: NSColor = isDarkAppearance ? .black : .white
-                numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: [
-                    .font: numFont,
-                    .foregroundColor: contrastColor
-                ])
+        // 2. Foreground progress arcs (0..50% fills left arc, 50..100% continues on right arc)
+        if ratio > 0 {
+            let leftRatio = min(1.0, ratio / 0.5)
+            let pLeft = NSBezierPath()
+            pLeft.appendArc(
+                withCenter: center,
+                radius: radius,
+                startAngle: leftStart,
+                endAngle: leftStart - max(3.0, leftSpan * leftRatio),
+                clockwise: true
+            )
+            pLeft.lineWidth = lineWidth
+            pLeft.lineCapStyle = .round
+            activeColor.setStroke()
+            pLeft.stroke()
+
+            if ratio > 0.5 {
+                let rightRatio = min(1.0, (ratio - 0.5) / 0.5)
+                let pRight = NSBezierPath()
+                pRight.appendArc(
+                    withCenter: center,
+                    radius: radius,
+                    startAngle: rightStart,
+                    endAngle: rightStart - max(3.0, rightSpan * rightRatio),
+                    clockwise: true
+                )
+                pRight.lineWidth = lineWidth
+                pRight.lineCapStyle = .round
+                activeColor.setStroke()
+                pRight.stroke()
             }
-            NSGraphicsContext.restoreGraphicsState()
         }
 
-        // Refined slender lightning bolt right next to the positive cap
-        if hasBolt {
-            let cx = capRect.maxX + 3.6
-            let cy = bodyRect.midY
-            let h: CGFloat = 11.5
-            let w: CGFloat = 5.4
+        // 3. Bold percentage digits sitting cleanly in the 12 o'clock top gap
+        let tx = center.x - numSize.width / 2.0
+        let topGapCenterY = rect.maxY - 3.3
+        let ty = topGapCenterY - numFont.capHeight / 2.0 + numFont.descender
+        numStr.draw(at: NSPoint(x: tx, y: ty), withAttributes: numAttrs)
+
+        // 4. Clean center indicator when charging or plugged in
+        if graphic.isCharging || graphic.externalConnected {
+            let cx = center.x
+            let cy = center.y
+            let h: CGFloat = 7.0
+            let w: CGFloat = 4.2
             let bolt = NSBezierPath()
-            bolt.move(to: NSPoint(x: cx + w * 0.14, y: cy + h * 0.50))
-            bolt.line(to: NSPoint(x: cx - w * 0.48, y: cy - h * 0.04))
-            bolt.line(to: NSPoint(x: cx + w * 0.02, y: cy - h * 0.04))
+            bolt.move(to: NSPoint(x: cx + w * 0.16, y: cy + h * 0.50))
+            bolt.line(to: NSPoint(x: cx - w * 0.50, y: cy - h * 0.04))
+            bolt.line(to: NSPoint(x: cx + w * 0.04, y: cy - h * 0.04))
             bolt.line(to: NSPoint(x: cx - w * 0.16, y: cy - h * 0.50))
-            bolt.line(to: NSPoint(x: cx + w * 0.48, y: cy + h * 0.06))
-            bolt.line(to: NSPoint(x: cx - w * 0.02, y: cy + h * 0.06))
+            bolt.line(to: NSPoint(x: cx + w * 0.50, y: cy + h * 0.06))
+            bolt.line(to: NSPoint(x: cx - w * 0.04, y: cy + h * 0.06))
             bolt.close()
-            (graphic.fillColor ?? strokeColor).setFill()
+            activeColor.setFill()
             bolt.fill()
+        }
+
+        // 5. Real-time wattage label nestled cleanly in the open bottom 6 o'clock mouth
+        if pwrStr.length > 0 {
+            let px = center.x - pwrSize.width / 2.0
+            let bottomCenterY = rect.minY + 3.2
+            let py = bottomCenterY - pwrFont.capHeight / 2.0 + pwrFont.descender
+            pwrStr.draw(at: NSPoint(x: px, y: py), withAttributes: pwrAttrs)
         }
     }
 
@@ -831,7 +864,7 @@ final class SystemStatusMenuController: NSObject {
             let labelFont = NSFont.systemFont(ofSize: 9.5, weight: .medium)
             let spacing: CGFloat = 8
             let hPad: CGFloat = 3
-            let height: CGFloat = 22
+            let height: CGFloat = 24
 
             var widths: [CGFloat] = []
             for cell in cells {
@@ -900,9 +933,9 @@ final class SystemStatusMenuController: NSObject {
         }
 
         // Stacked 2-row compact Retina vector drawingHandler (2x/3x native crispness)
-        let labelFont = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
-        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 10.0, weight: .semibold)
-        let spacing: CGFloat = 7
+        let labelFont = NSFont.systemFont(ofSize: 8.8, weight: .bold)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .bold)
+        let spacing: CGFloat = 8
         let hPad: CGFloat = 3
 
         var colWidths: [CGFloat] = []
@@ -916,13 +949,17 @@ final class SystemStatusMenuController: NSObject {
             }
         }
         let totalWidth = hPad * 2 + colWidths.reduce(0, +) + spacing * CGFloat(max(0, cells.count - 1))
-        let height: CGFloat = 22
+        let height: CGFloat = 24
 
         let image = NSImage(size: NSSize(width: totalWidth, height: height), flipped: false) { [weak self] _ in
             guard let self else { return false }
             appearance.performAsCurrentDrawingAppearance {
                 let primaryColor: NSColor = hasColor ? .labelColor : .black
-                let secondaryColor: NSColor = hasColor ? .secondaryLabelColor : NSColor.black.withAlphaComponent(0.65)
+                let secondaryColor: NSColor = hasColor ? .secondaryLabelColor : NSColor.black.withAlphaComponent(0.68)
+
+                // Optical vertical positions inside 24pt bar
+                let labelY = 17.5 - labelFont.capHeight / 2.0 + labelFont.descender
+                let valueY = 6.6 - valueFont.capHeight / 2.0 + valueFont.descender
 
                 var x = hPad
                 for (idx, cell) in cells.enumerated() {
@@ -948,7 +985,7 @@ final class SystemStatusMenuController: NSObject {
                         ]
                         let lSize = (cell.label as NSString).size(withAttributes: labelAttr)
                         let lx = x + (cw - lSize.width) / 2.0
-                        (cell.label as NSString).draw(at: NSPoint(x: lx, y: 11.5), withAttributes: labelAttr)
+                        (cell.label as NSString).draw(at: NSPoint(x: lx, y: labelY), withAttributes: labelAttr)
 
                         let valueAttr: [NSAttributedString.Key: Any] = [
                             .font: valueFont,
@@ -956,7 +993,7 @@ final class SystemStatusMenuController: NSObject {
                         ]
                         let vSize = (cell.value as NSString).size(withAttributes: valueAttr)
                         let vx = x + (cw - vSize.width) / 2.0
-                        (cell.value as NSString).draw(at: NSPoint(x: vx, y: 1.0), withAttributes: valueAttr)
+                        (cell.value as NSString).draw(at: NSPoint(x: vx, y: valueY), withAttributes: valueAttr)
                     }
 
                     x += cw + spacing
