@@ -325,17 +325,10 @@ final class MiniLaunchpadViewState: ObservableObject {
 
 // MARK: - Native Visual Effect & Auto-Focusing Search Field
 
-private struct LaunchpadVisualEffectBackground: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .hudWindow
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.wantsLayer = true
-        return view
+private struct LaunchpadVisualEffectBackground: View {
+    var body: some View {
+        GlobalGlassBackgroundView(cornerRadius: 20)
     }
-
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
 }
 
 private struct LaunchpadSearchTextField: NSViewRepresentable {
@@ -768,6 +761,7 @@ final class MiniLaunchpadController: NSObject {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         p.isMovableByWindowBackground = false
         p.hidesOnDeactivate = false
+        p.appearance = GlassMaterialSettings.shared.appearanceMode.nsAppearance
 
         let rootView = MiniLaunchpadView(
             state: state,

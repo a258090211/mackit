@@ -53,7 +53,9 @@ struct ControlCenterView: View {
     @ObservedObject var model: ControlCenterModel
     @ObservedObject var updater = UpdateManager.shared
     @ObservedObject var hotKeys = GlobalHotKeyManager.shared
+    @ObservedObject var glassSettings = GlassMaterialSettings.shared
     @State private var showHotKeysDrawer = false
+    @State private var showGlassDrawer = false
     var onClosePopover: () -> Void
     var onSizeMayChange: () -> Void = {}
 
@@ -366,6 +368,65 @@ struct ControlCenterView: View {
                                 .labelsHidden()
                                 .frame(width: 78)
                             }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+
+            // 3.6 Global Liquid Glass Appearance Drawer
+            VStack(spacing: 6) {
+                Button {
+                    showGlassDrawer.toggle()
+                    DispatchQueue.main.async { onSizeMayChange() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        Text("全局液态玻璃外观")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(.primary)
+                        Spacer()
+                        Text("\(glassSettings.appearanceMode.title) · \(glassSettings.levelName)")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                        Image(systemName: showGlassDrawer ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if showGlassDrawer {
+                    VStack(spacing: 8) {
+                        Picker("", selection: $glassSettings.appearanceMode) {
+                            ForEach(GlassAppearanceMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                        .labelsHidden()
+
+                        HStack(spacing: 8) {
+                            Image(systemName: "square.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.secondary)
+                            Slider(
+                                value: Binding(
+                                    get: { Double(glassSettings.level) },
+                                    set: { glassSettings.level = Int($0.rounded()) }
+                                ),
+                                in: 0...5,
+                                step: 1
+                            )
+                            Image(systemName: "square.dashed")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.secondary)
                         }
                     }
                     .padding(.top, 2)

@@ -34,13 +34,15 @@ swiftc -O \
   "$PROJECT_DIR/src/SystemMonitor.swift" \
   "$PROJECT_DIR/src/SystemStatusPopover.swift" \
   "$PROJECT_DIR/src/UpdateManager.swift" \
+  "$PROJECT_DIR/src/CalendarEngine.swift" \
+  "$PROJECT_DIR/src/CalendarFullscreenAlert.swift" \
   "$PROJECT_DIR/src/CalendarPopover.swift" \
   "$PROJECT_DIR/src/MiniLaunchpad.swift" \
   "$PROJECT_DIR/src/MolePopover.swift" \
   "$PROJECT_DIR/src/ControlCenterPopover.swift" \
   "$PROJECT_DIR/src/main.swift" \
   -o "$BIN_PATH" \
-  -framework Cocoa -framework SwiftUI -framework WebKit -framework CoreGraphics -framework IOKit -framework Carbon
+  -framework Cocoa -framework SwiftUI -framework EventKit -framework CoreGraphics -framework IOKit -framework Carbon
 
 echo "==> Signing MacKit.app..."
 if security find-identity -v -p codesigning | grep -q "aerospace-codesign-certificate"; then

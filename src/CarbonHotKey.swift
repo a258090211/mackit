@@ -48,8 +48,69 @@ struct HotKeyCombo: Codable, Equatable, Hashable {
         case kVK_ANSI_X: return "X"
         case kVK_ANSI_Y: return "Y"
         case kVK_ANSI_Z: return "Z"
+        case kVK_ANSI_0: return "0"
+        case kVK_ANSI_1: return "1"
+        case kVK_ANSI_2: return "2"
+        case kVK_ANSI_3: return "3"
+        case kVK_ANSI_4: return "4"
+        case kVK_ANSI_5: return "5"
+        case kVK_ANSI_6: return "6"
+        case kVK_ANSI_7: return "7"
+        case kVK_ANSI_8: return "8"
+        case kVK_ANSI_9: return "9"
+        case kVK_ANSI_Minus: return "-"
+        case kVK_ANSI_Equal: return "="
+        case kVK_ANSI_LeftBracket: return "["
+        case kVK_ANSI_RightBracket: return "]"
+        case kVK_ANSI_Backslash: return "\\"
+        case kVK_ANSI_Semicolon: return ";"
+        case kVK_ANSI_Quote: return "'"
+        case kVK_ANSI_Comma: return ","
+        case kVK_ANSI_Period: return "."
+        case kVK_ANSI_Slash: return "/"
+        case kVK_ANSI_Grave: return "`"
+        case kVK_Delete: return "⌫"
+        case kVK_ForwardDelete: return "⌦"
+        case kVK_LeftArrow: return "←"
+        case kVK_RightArrow: return "→"
+        case kVK_UpArrow: return "↑"
+        case kVK_DownArrow: return "↓"
+        case kVK_Home: return "Home"
+        case kVK_End: return "End"
+        case kVK_PageUp: return "PgUp"
+        case kVK_PageDown: return "PgDn"
+        case kVK_F1: return "F1"
+        case kVK_F2: return "F2"
+        case kVK_F3: return "F3"
+        case kVK_F4: return "F4"
+        case kVK_F5: return "F5"
+        case kVK_F6: return "F6"
+        case kVK_F7: return "F7"
+        case kVK_F8: return "F8"
+        case kVK_F9: return "F9"
+        case kVK_F10: return "F10"
+        case kVK_F11: return "F11"
+        case kVK_F12: return "F12"
         default: return "Key(\(code))"
         }
+    }
+
+    var cgEventFlags: CGEventFlags {
+        var f: CGEventFlags = []
+        if (modifiers & UInt32(cmdKey)) != 0 { f.insert(.maskCommand) }
+        if (modifiers & UInt32(optionKey)) != 0 { f.insert(.maskAlternate) }
+        if (modifiers & UInt32(controlKey)) != 0 { f.insert(.maskControl) }
+        if (modifiers & UInt32(shiftKey)) != 0 { f.insert(.maskShift) }
+        return f
+    }
+
+    static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var m: UInt32 = 0
+        if flags.contains(.command) { m |= UInt32(cmdKey) }
+        if flags.contains(.option) { m |= UInt32(optionKey) }
+        if flags.contains(.control) { m |= UInt32(controlKey) }
+        if flags.contains(.shift) { m |= UInt32(shiftKey) }
+        return m
     }
 
     static let optSpace = HotKeyCombo(keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
@@ -57,10 +118,12 @@ struct HotKeyCombo: Codable, Equatable, Hashable {
     static let ctrlOptL = HotKeyCombo(keyCode: UInt32(kVK_ANSI_L), modifiers: UInt32(controlKey | optionKey))
     static let ctrlOptC = HotKeyCombo(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(controlKey | optionKey))
     static let ctrlOptK = HotKeyCombo(keyCode: UInt32(kVK_ANSI_K), modifiers: UInt32(controlKey | optionKey))
+    static let ctrlOptD = HotKeyCombo(keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(controlKey | optionKey))
 }
 
 enum GlobalHotKeyAction: String, CaseIterable, Codable, Identifiable {
     case toggleMiniLaunchpad
+    case toggleCalendar
     case toggleCaffeinate
     case startCleanMode
 
@@ -69,6 +132,7 @@ enum GlobalHotKeyAction: String, CaseIterable, Codable, Identifiable {
     var title: String {
         switch self {
         case .toggleMiniLaunchpad: return "微启动台"
+        case .toggleCalendar: return "切换日历"
         case .toggleCaffeinate: return "切换防休眠"
         case .startCleanMode: return "屏幕清洁"
         }
@@ -77,6 +141,7 @@ enum GlobalHotKeyAction: String, CaseIterable, Codable, Identifiable {
     var defaultCombo: HotKeyCombo {
         switch self {
         case .toggleMiniLaunchpad: return .optSpace
+        case .toggleCalendar: return .ctrlOptD
         case .toggleCaffeinate: return .ctrlOptC
         case .startCleanMode: return .ctrlOptK
         }
@@ -85,6 +150,7 @@ enum GlobalHotKeyAction: String, CaseIterable, Codable, Identifiable {
     var presetCombos: [HotKeyCombo] {
         switch self {
         case .toggleMiniLaunchpad: return [.optSpace, .ctrlOptSpace, .ctrlOptL]
+        case .toggleCalendar: return [.ctrlOptD, HotKeyCombo(keyCode: UInt32(kVK_ANSI_C), modifiers: UInt32(controlKey | shiftKey))]
         case .toggleCaffeinate: return [.ctrlOptC, HotKeyCombo(keyCode: UInt32(kVK_ANSI_S), modifiers: UInt32(controlKey | optionKey))]
         case .startCleanMode: return [.ctrlOptK, HotKeyCombo(keyCode: UInt32(kVK_ANSI_X), modifiers: UInt32(controlKey | optionKey))]
         }

@@ -1,5 +1,7 @@
+import Carbon
 import Cocoa
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MouseSettingsInlineView: View {
     @ObservedObject var engine = MouseFixEngine.shared
@@ -8,6 +10,8 @@ struct MouseSettingsInlineView: View {
 
     @State private var selectedTab: Int = 0
     @State private var hasAccessibility: Bool = MouseFixEngine.shared.hasAccessibilityPermission
+    @State private var availableShortcuts: [String] = []
+    @State private var loadedShortcuts: Bool = false
 
     private let timer = Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()
 
@@ -183,6 +187,9 @@ struct MouseSettingsInlineView: View {
             buttonCard("侧键 4（后退键）", mapping: $engine.config.button4)
             buttonCard("侧键 5（前进键）", mapping: $engine.config.button5)
         }
+        .onAppear {
+            loadShortcutsIfNeeded()
+        }
     }
 
     private var pointerTab: some View {
@@ -258,13 +265,19 @@ struct MouseSettingsInlineView: View {
                     .font(.system(size: 11))
                 Spacer()
                 Picker("", selection: mapping.clickAction) {
-                    ForEach(MouseClickAction.allCases) { a in Text(a.label).tag(a) }
+                    ForEach(MouseClickAction.builtInCases) { a in Text(a.label).tag(a) }
+                    Divider()
+                    ForEach(MouseClickAction.mediaCases) { a in Text(a.label).tag(a) }
+                    Divider()
+                    ForEach(MouseClickAction.extensibleCases) { a in Text(a.label).tag(a) }
                 }
                 .pickerStyle(.menu)
                 .controlSize(.small)
                 .labelsHidden()
-                .frame(width: 175)
+                .frame(width: 185)
             }
+
+            actionParameterRow(mapping: mapping)
 
             HStack {
                 Text("按住 + 滚轮")
@@ -276,10 +289,226 @@ struct MouseSettingsInlineView: View {
                 .pickerStyle(.menu)
                 .controlSize(.small)
                 .labelsHidden()
-                .frame(width: 175)
+                .frame(width: 185)
             }
         }
         .padding(9)
         .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
+    }
+
+    @ViewBuilder
+    private func actionParameterRow(mapping: Binding<ButtonMapping>) -> some View {
+        switch mapping.wrappedValue.clickAction {
+        case .customShortcut:
+            HStack(spacing: 6) {
+                Text("快捷键")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.secondary)
+                Spacer()
+                ShortcutRecorderButton(combo: mapping.customShortcut)
+                if mapping.wrappedValue.customShortcut != nil {
+                    Button {
+                        mapping.wrappedValue.customShortcut = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("清除快捷键")
+                }
+            }
+
+        case .openApp:
+            HStack(spacing: 6) {
+                if let path = mapping.wrappedValue.appPath, !path.isEmpty {
+                    let icon = NSWorkspace.shared.icon(forFile: path)
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 15, height: 15)
+                    Text(FileManager.default.displayName(atPath: path))
+                        .font(.system(size: 10.5))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Text("未选择应用")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Button("选择应用…") {
+                    chooseApplication(for: mapping)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .medium))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08)))
+            }
+
+        case .openURL:
+            TextField("输入 URL 或 Scheme（如 raycast://…）", text: optionalTextBinding(mapping.urlString))
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .font(.system(size: 10.5))
+
+        case .runShortcut:
+            HStack(spacing: 5) {
+                TextField("快捷指令名称", text: optionalTextBinding(mapping.shortcutName))
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                    .font(.system(size: 10.5))
+
+                if !availableShortcuts.isEmpty {
+                    Menu {
+                        ForEach(availableShortcuts, id: \.self) { name in
+                            Button(name) {
+                                mapping.wrappedValue.shortcutName = name
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 10.5))
+                            .frame(width: 22, height: 20)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.08)))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("从本机快捷指令选择")
+                }
+            }
+
+        case .runShell:
+            TextField("Shell / osascript 命令", text: optionalTextBinding(mapping.shellCommand))
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .font(.system(size: 10.5, design: .monospaced))
+
+        default:
+            EmptyView()
+        }
+    }
+
+    private func optionalTextBinding(_ binding: Binding<String?>) -> Binding<String> {
+        Binding<String>(
+            get: { binding.wrappedValue ?? "" },
+            set: { binding.wrappedValue = $0 }
+        )
+    }
+
+    private func chooseApplication(for mapping: Binding<ButtonMapping>) {
+        GlassPopoverPanel.suppressDismiss = true
+        let panel = NSOpenPanel()
+        panel.title = "选择要打开或切换的应用"
+        panel.allowedContentTypes = [.application]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+
+        let response = panel.runModal()
+        if response == .OK, let url = panel.url {
+            mapping.wrappedValue.appPath = url.path
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            GlassPopoverPanel.suppressDismiss = false
+        }
+    }
+
+    private func loadShortcutsIfNeeded() {
+        guard !loadedShortcuts else { return }
+        loadedShortcuts = true
+        DispatchQueue.global(qos: .utility).async {
+            let proc = Process()
+            let pipe = Pipe()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+            proc.arguments = ["list"]
+            proc.standardOutput = pipe
+            proc.standardError = FileHandle.nullDevice
+            do {
+                try proc.run()
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                proc.waitUntilExit()
+                guard proc.terminationStatus == 0,
+                      let out = String(data: data, encoding: .utf8) else { return }
+                let names = out
+                    .components(separatedBy: .newlines)
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                DispatchQueue.main.async {
+                    self.availableShortcuts = names
+                }
+            } catch {
+                // Ignore if shortcuts CLI is unavailable
+            }
+        }
+    }
+}
+
+private struct ShortcutRecorderButton: View {
+    @Binding var combo: HotKeyCombo?
+    @State private var isRecording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        Button {
+            if isRecording {
+                stopRecording()
+            } else {
+                startRecording()
+            }
+        } label: {
+            Text(labelText)
+                .font(.system(size: 10.5, weight: .medium, design: combo != nil && !isRecording ? .monospaced : .default))
+                .foregroundColor(isRecording ? .accentColor : (combo != nil ? .primary : .secondary))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 5)
+                        .fill(isRecording ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.08))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(isRecording ? Color.accentColor : Color.clear, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .onDisappear {
+            stopRecording()
+        }
+    }
+
+    private var labelText: String {
+        if isRecording {
+            return "按下快捷键… (Esc 取消)"
+        }
+        if let combo {
+            return combo.displayLabel
+        }
+        return "点击录制…"
+    }
+
+    private func startRecording() {
+        stopRecording()
+        isRecording = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let mods = HotKeyCombo.carbonModifiers(from: event.modifierFlags)
+            if Int(event.keyCode) == kVK_Escape && mods == 0 {
+                stopRecording()
+                return nil
+            }
+            combo = HotKeyCombo(keyCode: UInt32(event.keyCode), modifiers: mods)
+            stopRecording()
+            return nil
+        }
+    }
+
+    private func stopRecording() {
+        isRecording = false
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
     }
 }

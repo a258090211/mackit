@@ -58,6 +58,11 @@ final class MacKitAppDelegate: NSObject, NSApplicationDelegate {
                 self?.calendar.closePopover()
                 self?.sysMonitor.closePopover()
                 MiniLaunchpadController.shared.toggle()
+            case .toggleCalendar:
+                self?.controlCenter.closePopover()
+                self?.sysMonitor.closePopover()
+                MiniLaunchpadController.shared.hide()
+                self?.calendar.togglePopover()
             case .toggleCaffeinate:
                 HardwareControl.shared.toggleCaffeinate()
             case .startCleanMode:

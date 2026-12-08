@@ -76,6 +76,27 @@ enum MouseClickAction: String, Codable, CaseIterable, Identifiable {
     case forward = "forward"
     case spaceLeft = "spaceLeft"
     case spaceRight = "spaceRight"
+    case playPause = "playPause"
+    case nextTrack = "nextTrack"
+    case previousTrack = "previousTrack"
+    case mute = "mute"
+    case customShortcut = "customShortcut"
+    case openApp = "openApp"
+    case openURL = "openURL"
+    case runShortcut = "runShortcut"
+    case runShell = "runShell"
+
+    static var builtInCases: [MouseClickAction] {
+        [.none, .missionControl, .showDesktop, .appExpose, .launchpad, .back, .forward, .spaceLeft, .spaceRight]
+    }
+
+    static var mediaCases: [MouseClickAction] {
+        [.playPause, .nextTrack, .previousTrack, .mute]
+    }
+
+    static var extensibleCases: [MouseClickAction] {
+        [.customShortcut, .openApp, .openURL, .runShortcut, .runShell]
+    }
 
     var id: String { rawValue }
     var label: String {
@@ -89,6 +110,15 @@ enum MouseClickAction: String, Codable, CaseIterable, Identifiable {
         case .forward: return "前进 (⌘])"
         case .spaceLeft: return "左侧桌面 (⌃←)"
         case .spaceRight: return "右侧桌面 (⌃→)"
+        case .playPause: return "播放 / 暂停"
+        case .nextTrack: return "下一曲"
+        case .previousTrack: return "上一曲"
+        case .mute: return "静音切换"
+        case .customShortcut: return "自定义快捷键…"
+        case .openApp: return "打开 / 切换应用…"
+        case .openURL: return "打开 URL / Scheme…"
+        case .runShortcut: return "运行快捷指令…"
+        case .runShell: return "运行 Shell / AppleScript…"
         }
     }
 }
@@ -113,6 +143,12 @@ enum MouseHoldScrollAction: String, Codable, CaseIterable, Identifiable {
 struct ButtonMapping: Codable, Equatable {
     var clickAction: MouseClickAction
     var holdScrollAction: MouseHoldScrollAction
+
+    var customShortcut: HotKeyCombo? = nil
+    var appPath: String? = nil
+    var urlString: String? = nil
+    var shortcutName: String? = nil
+    var shellCommand: String? = nil
 }
 
 struct MouseFixConfig: Codable, Equatable {
@@ -325,7 +361,7 @@ final class MouseFixEngine: ObservableObject {
                 }
                 if !didScroll {
                     if map.clickAction != .none {
-                        performClickAction(map.clickAction)
+                        performClickAction(map)
                     } else {
                         // clickAction is .none ("默认（不拦截）"), re-post the original button click
                         repostOtherMouseClick(buttonNumber: btn, location: loc)
@@ -495,8 +531,8 @@ final class MouseFixEngine: ObservableObject {
         }
     }
 
-    private func performClickAction(_ action: MouseClickAction) {
-        switch action {
+    private func performClickAction(_ mapping: ButtonMapping) {
+        switch mapping.clickAction {
         case .none:
             break
         case .missionControl:
@@ -517,6 +553,83 @@ final class MouseFixEngine: ObservableObject {
             postSymbolicHotKey(79, fallbackKeyCode: 123, fallbackFlags: [.maskControl, .maskSecondaryFn]) // Space Left
         case .spaceRight:
             postSymbolicHotKey(81, fallbackKeyCode: 124, fallbackFlags: [.maskControl, .maskSecondaryFn]) // Space Right
+        case .playPause:
+            postMediaKey(16) // NX_KEYTYPE_PLAY
+        case .nextTrack:
+            postMediaKey(17) // NX_KEYTYPE_NEXT
+        case .previousTrack:
+            postMediaKey(18) // NX_KEYTYPE_PREVIOUS
+        case .mute:
+            postMediaKey(7) // NX_KEYTYPE_MUTE
+        case .customShortcut:
+            if let combo = mapping.customShortcut {
+                triggerKey(keyCode: CGKeyCode(combo.keyCode), flags: combo.cgEventFlags)
+            }
+        case .openApp:
+            guard let rawPath = mapping.appPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawPath.isEmpty else { return }
+            let appURL = URL(fileURLWithPath: rawPath).standardizedFileURL
+            DispatchQueue.main.async {
+                if let front = NSWorkspace.shared.frontmostApplication,
+                   front.bundleURL?.standardizedFileURL.path == appURL.path {
+                    front.hide()
+                } else {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = true
+                    NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
+                }
+            }
+        case .openURL:
+            guard let rawURL = mapping.urlString?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawURL.isEmpty,
+                  let url = URL(string: rawURL) else { return }
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(url)
+            }
+        case .runShortcut:
+            guard let name = mapping.shortcutName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
+                proc.arguments = ["run", name]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+            }
+        case .runShell:
+            guard let cmd = mapping.shellCommand?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cmd.isEmpty else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                proc.arguments = ["-lc", cmd]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+            }
+        }
+    }
+
+    private func postMediaKey(_ keyType: Int32) {
+        DispatchQueue.main.async {
+            for isDown in [true, false] {
+                let flags = NSEvent.ModifierFlags(rawValue: isDown ? 0xa00 : 0xb00)
+                let data1 = (Int(keyType) << 16) | ((isDown ? 0xa : 0xb) << 8)
+                if let ev = NSEvent.otherEvent(
+                    with: .systemDefined,
+                    location: .zero,
+                    modifierFlags: flags,
+                    timestamp: 0,
+                    windowNumber: 0,
+                    context: nil,
+                    subtype: 8,
+                    data1: data1,
+                    data2: -1
+                )?.cgEvent {
+                    ev.post(tap: .cghidEventTap)
+                }
+            }
         }
     }
 

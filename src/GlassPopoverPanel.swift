@@ -1,17 +1,115 @@
 import Cocoa
+import SwiftUI
 
-/// Borderless anchored panel with native Apple Liquid Glass (`NSGlassEffectView` on macOS 26+)
-/// and automatic `NSVisualEffectView` fallback on earlier macOS or Reduce Transparency.
+enum GlassAppearanceMode: String, CaseIterable, Identifiable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "暗夜玻璃"
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+}
+
+/// Global glass panel appearance & transparency settings.
+/// Uses MiniLaunchpad's crisp native `NSVisualEffectView` behind-window glass recipe
+/// (default level 5 = `.hudWindow` for vivid color-transmitting translucency) across all windows.
+final class GlassMaterialSettings: ObservableObject {
+    static let shared = GlassMaterialSettings()
+    static let didChangeNotification = Notification.Name("mackit.glass.transparencyChanged")
+
+    private static let levelKey = "mackit.glass.transparency.level"
+    private static let appearanceKey = "mackit.glass.appearance.mode"
+
+    /// 0..5 from most opaque (.contentBackground) to most translucent (.hudWindow). Default 5 (.hudWindow).
+    @Published var level: Int {
+        didSet {
+            let clamped = max(0, min(5, level))
+            if clamped != level {
+                level = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Self.levelKey)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        }
+    }
+
+    @Published var appearanceMode: GlassAppearanceMode {
+        didSet {
+            UserDefaults.standard.set(appearanceMode.rawValue, forKey: Self.appearanceKey)
+            NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+        }
+    }
+
+    static let materials: [NSVisualEffectView.Material] = [
+        .contentBackground, // 0: 实色
+        .sheet,             // 1: 柔和
+        .headerView,        // 2: 轻透
+        .menu,              // 3: 标准
+        .popover,           // 4: 弹窗磨砂
+        .hudWindow          // 5: 极透玻璃 (微启动台同款)
+    ]
+
+    static let levelNames: [String] = [
+        "实色", "柔和", "轻透", "标准", "弹窗磨砂", "极透玻璃"
+    ]
+
+    private init() {
+        if UserDefaults.standard.object(forKey: Self.levelKey) != nil {
+            self.level = max(0, min(5, UserDefaults.standard.integer(forKey: Self.levelKey)))
+        } else {
+            self.level = 5 // .hudWindow (MiniLaunchpad glass style) by default
+        }
+        if let raw = UserDefaults.standard.string(forKey: Self.appearanceKey),
+           let mode = GlassAppearanceMode(rawValue: raw) {
+            self.appearanceMode = mode
+        } else {
+            self.appearanceMode = .system
+        }
+    }
+
+    var effectiveVisualEffectMaterial: NSVisualEffectView.Material {
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+            return .windowBackground
+        }
+        return Self.materials[max(0, min(Self.materials.count - 1, level))]
+    }
+
+    var levelName: String {
+        Self.levelNames[max(0, min(Self.levelNames.count - 1, level))]
+    }
+}
+
+/// Borderless anchored panel using MiniLaunchpad's vivid behind-window NSVisualEffectView glass recipe.
 final class GlassPopoverPanel: NSPanel {
-    static let cornerRadius: CGFloat = 16.0
+    static let cornerRadius: CGFloat = 18.0
+    static var suppressDismiss: Bool = false
 
     private let childVC: NSViewController
-    private let rootContainer = NSView()
+    private let rootView = NSView()
+    private let visualEffectView = NSVisualEffectView()
     private let contentHost = NSView()
-    private var backgroundView: NSView?
+    private var rimView: GlassRimOverlayView?
     private var anchorButton: NSStatusBarButton?
     private var globalMonitor: Any?
     private var resignObserver: NSObjectProtocol?
+    private var materialObserver: NSObjectProtocol?
+    private var accessibilityObserver: NSObjectProtocol?
+    private var currentSize = NSSize(width: 320, height: 320)
 
     private(set) var lastGlobalCloseTime: TimeInterval = 0
     var onClose: (() -> Void)?
@@ -37,7 +135,14 @@ final class GlassPopoverPanel: NSPanel {
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
-        setupGlassHierarchy()
+        setupFixedHierarchy()
+        updateBackdrop()
+        observeMaterialChanges()
+    }
+
+    deinit {
+        if let obs = materialObserver { NotificationCenter.default.removeObserver(obs) }
+        if let obs = accessibilityObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
     }
 
     override var canBecomeKey: Bool { true }
@@ -47,39 +152,70 @@ final class GlassPopoverPanel: NSPanel {
         closePanel()
     }
 
-    private func setupGlassHierarchy() {
-        rootContainer.wantsLayer = true
-        rootContainer.layer?.backgroundColor = NSColor.clear.cgColor
-        rootContainer.layer?.cornerRadius = Self.cornerRadius
-        rootContainer.layer?.masksToBounds = true
-        contentView = rootContainer
+    /// Permanent view hierarchy: `contentHost` and `childVC.view` are mounted ONCE and never reparented.
+    private func setupFixedHierarchy() {
+        let bounds = NSRect(origin: .zero, size: currentSize)
 
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        rootView.frame = bounds
+        rootView.autoresizingMask = [.width, .height]
+        rootView.wantsLayer = true
+        rootView.layer?.backgroundColor = NSColor.clear.cgColor
+        rootView.layer?.cornerRadius = Self.cornerRadius
+        rootView.layer?.cornerCurve = .continuous
+        rootView.layer?.masksToBounds = true
 
-        let fx = NSVisualEffectView(frame: rootContainer.bounds)
-        fx.autoresizingMask = [.width, .height]
-        fx.material = reduceTransparency ? .windowBackground : .menu
-        fx.blendingMode = .behindWindow
-        fx.state = .active
-        fx.wantsLayer = true
-        fx.layer?.cornerRadius = Self.cornerRadius
-        fx.layer?.masksToBounds = true
+        visualEffectView.frame = bounds
+        visualEffectView.autoresizingMask = [.width, .height]
+        visualEffectView.blendingMode = .behindWindow
+        visualEffectView.state = .active
+        visualEffectView.wantsLayer = true
+        rootView.addSubview(visualEffectView)
 
-        contentHost.frame = fx.bounds
+        contentHost.frame = bounds
         contentHost.autoresizingMask = [.width, .height]
+        contentHost.wantsLayer = true
+        contentHost.layer?.backgroundColor = NSColor.clear.cgColor
+
         let childView = childVC.view
+        childView.translatesAutoresizingMaskIntoConstraints = true
         childView.autoresizingMask = [.width, .height]
         childView.frame = contentHost.bounds
         contentHost.addSubview(childView)
-        fx.addSubview(contentHost)
+        rootView.addSubview(contentHost)
 
-        // Subtle specular glass rim highlight overlay (non-interactive)
-        let rim = GlassRimOverlayView(frame: fx.bounds, cornerRadius: Self.cornerRadius)
+        let rim = GlassRimOverlayView(frame: bounds, cornerRadius: Self.cornerRadius)
         rim.autoresizingMask = [.width, .height]
-        fx.addSubview(rim)
+        rootView.addSubview(rim)
+        rimView = rim
 
-        rootContainer.addSubview(fx)
-        backgroundView = fx
+        contentView = rootView
+    }
+
+    /// Updates material & appearance live without ever reparenting views.
+    private func updateBackdrop() {
+        let settings = GlassMaterialSettings.shared
+        appearance = settings.appearanceMode.nsAppearance
+        visualEffectView.material = settings.effectiveVisualEffectMaterial
+        rimView?.isLiquidGlass = (settings.level >= 4)
+        rimView?.needsDisplay = true
+        invalidateShadow()
+    }
+
+    private func observeMaterialChanges() {
+        materialObserver = NotificationCenter.default.addObserver(
+            forName: GlassMaterialSettings.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateBackdrop()
+        }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateBackdrop()
+        }
     }
 
     func show(relativeTo button: NSStatusBarButton, size: NSSize) {
@@ -126,10 +262,13 @@ final class GlassPopoverPanel: NSPanel {
     }
 
     private func syncChildFrame(size: NSSize) {
-        rootContainer.frame = NSRect(origin: .zero, size: size)
-        backgroundView?.frame = rootContainer.bounds
-        contentHost.frame = NSRect(origin: .zero, size: size)
-        childVC.view.frame = contentHost.bounds
+        currentSize = size
+        let bounds = NSRect(origin: .zero, size: size)
+        rootView.frame = bounds
+        visualEffectView.frame = bounds
+        contentHost.frame = bounds
+        childVC.view.frame = bounds
+        rimView?.frame = bounds
     }
 
     private func anchoredFrame(for button: NSStatusBarButton, size: NSSize) -> NSRect {
@@ -167,6 +306,7 @@ final class GlassPopoverPanel: NSPanel {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self, self.isVisible else { return }
             self.globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                guard !Self.suppressDismiss else { return }
                 self?.lastGlobalCloseTime = ProcessInfo.processInfo.systemUptime
                 self?.closePanel()
             }
@@ -175,6 +315,7 @@ final class GlassPopoverPanel: NSPanel {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
+                guard !Self.suppressDismiss else { return }
                 self?.closePanel()
             }
         }
@@ -192,9 +333,10 @@ final class GlassPopoverPanel: NSPanel {
     }
 }
 
-/// Non-interactive specular glass rim border + delicate top light sheen.
+/// Non-interactive Liquid Glass Fresnel rim border + subtle top curved-glass specular sheen.
 private final class GlassRimOverlayView: NSView {
     private let cornerRadius: CGFloat
+    var isLiquidGlass: Bool = true
 
     init(frame: NSRect, cornerRadius: CGFloat) {
         self.cornerRadius = cornerRadius
@@ -209,24 +351,120 @@ private final class GlassRimOverlayView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let insetRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let borderPath = NSBezierPath(roundedRect: insetRect, xRadius: cornerRadius - 0.5, yRadius: cornerRadius - 0.5)
-        borderPath.lineWidth = 1.0
 
-        // Crisp luminous rim border (slightly brighter in dark mode, delicate frosted edge in light mode)
-        let strokeColor = isDark
-            ? NSColor.white.withAlphaComponent(0.22)
-            : NSColor.white.withAlphaComponent(0.65)
-        strokeColor.setStroke()
-        borderPath.stroke()
+        // 1. Subtle top curved-glass light sheen (gives physical lens depth)
+        if isLiquidGlass {
+            ctx.saveGState()
+            let clipPath = CGPath(roundedRect: bounds, cornerWidth: cornerRadius, cornerHeight: cornerRadius, transform: nil)
+            ctx.addPath(clipPath)
+            ctx.clip()
 
-        // Outer hairline definition in light mode so glass edges stay crisp against bright windows
-        if !isDark {
-            let outerPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: cornerRadius, yRadius: cornerRadius)
-            outerPath.lineWidth = 0.5
-            NSColor.black.withAlphaComponent(0.10).setStroke()
-            outerPath.stroke()
+            let sheenTopAlpha: CGFloat = isDark ? 0.11 : 0.28
+            let sheenColors = [
+                NSColor.white.withAlphaComponent(sheenTopAlpha).cgColor,
+                NSColor.white.withAlphaComponent(0.0).cgColor
+            ] as CFArray
+            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: sheenColors, locations: [0.0, 1.0]) {
+                ctx.drawLinearGradient(
+                    grad,
+                    start: CGPoint(x: bounds.midX, y: bounds.maxY),
+                    end: CGPoint(x: bounds.midX, y: bounds.maxY - 34),
+                    options: []
+                )
+            }
+            ctx.restoreGState()
         }
+
+        // 2. Diagonal Fresnel specular rim (bright catch-lights at top-left and bottom-right)
+        ctx.saveGState()
+        let insetRect = bounds.insetBy(dx: 0.75, dy: 0.75)
+        let rimPath = CGPath(roundedRect: insetRect, cornerWidth: cornerRadius - 0.75, cornerHeight: cornerRadius - 0.75, transform: nil)
+        ctx.addPath(rimPath)
+        ctx.setLineWidth(isLiquidGlass ? 1.25 : 1.0)
+        ctx.replacePathWithStrokedPath()
+        ctx.clip()
+
+        let peakAlpha: CGFloat = isDark ? (isLiquidGlass ? 0.44 : 0.24) : (isLiquidGlass ? 0.88 : 0.65)
+        let midAlpha: CGFloat = isDark ? 0.08 : 0.16
+        let tailAlpha: CGFloat = isDark ? (isLiquidGlass ? 0.26 : 0.14) : (isLiquidGlass ? 0.58 : 0.35)
+        let rimColors = [
+            NSColor.white.withAlphaComponent(peakAlpha).cgColor,
+            NSColor.white.withAlphaComponent(midAlpha).cgColor,
+            NSColor.white.withAlphaComponent(tailAlpha).cgColor
+        ] as CFArray
+        if let rimGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: rimColors, locations: [0.0, 0.5, 1.0]) {
+            ctx.drawLinearGradient(
+                rimGrad,
+                start: CGPoint(x: bounds.minX, y: bounds.maxY),
+                end: CGPoint(x: bounds.maxX, y: bounds.minY),
+                options: []
+            )
+        }
+        ctx.restoreGState()
+
+        // 3. Razor-crisp outer hairline definition
+        let outerPath = NSBezierPath(
+            roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25),
+            xRadius: cornerRadius,
+            yRadius: cornerRadius
+        )
+        outerPath.lineWidth = 0.5
+        (isDark ? NSColor.black.withAlphaComponent(0.32) : NSColor.black.withAlphaComponent(0.11)).setStroke()
+        outerPath.stroke()
+    }
+}
+
+private extension NSImage {
+    /// 9-slice stretchable rounded-rect mask for NSVisualEffectView.maskImage.
+    /// Preserves native WindowServer vibrancy and exact rounded window shadows without layer clipping artifacts.
+    static func glassMask(withCornerRadius radius: CGFloat) -> NSImage {
+        let edge = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
+    }
+}
+
+/// Reusable SwiftUI background view that mirrors the global `GlassMaterialSettings`
+/// (native Liquid Glass `NSGlassEffectView` on macOS 26+ / `NSVisualEffectView` fallback + Fresnel rim).
+struct GlobalGlassBackgroundView: View {
+    var cornerRadius: CGFloat = GlassPopoverPanel.cornerRadius
+    @ObservedObject private var settings = GlassMaterialSettings.shared
+
+    var body: some View {
+        GlobalGlassBackdropRepresentable(
+            cornerRadius: cornerRadius,
+            level: settings.level,
+            appearanceMode: settings.appearanceMode
+        )
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+    }
+}
+
+private struct GlobalGlassBackdropRepresentable: NSViewRepresentable {
+    let cornerRadius: CGFloat
+    let level: Int
+    let appearanceMode: GlassAppearanceMode
+
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let fx = NSVisualEffectView()
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        fx.wantsLayer = true
+        fx.material = GlassMaterialSettings.shared.effectiveVisualEffectMaterial
+        return fx
+    }
+
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        nsView.window?.appearance = appearanceMode.nsAppearance
+        nsView.appearance = appearanceMode.nsAppearance
+        nsView.material = GlassMaterialSettings.shared.effectiveVisualEffectMaterial
     }
 }
