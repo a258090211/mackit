@@ -36,6 +36,8 @@ swiftc -O \
   "$PROJECT_DIR/src/UpdateManager.swift" \
   "$PROJECT_DIR/src/CalendarEngine.swift" \
   "$PROJECT_DIR/src/CalendarFullscreenAlert.swift" \
+  "$PROJECT_DIR/src/WeatherEngine.swift" \
+  "$PROJECT_DIR/src/WeatherView.swift" \
   "$PROJECT_DIR/src/CalendarPopover.swift" \
   "$PROJECT_DIR/src/MiniLaunchpad.swift" \
   "$PROJECT_DIR/src/MolePopover.swift" \

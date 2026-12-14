@@ -88,18 +88,26 @@ enum CalendarStatusIconFactory {
 
 // MARK: - Popover UI Mode State
 
+enum CalendarPopoverTab: String {
+    case calendar
+    case weather
+}
+
 final class CalendarPopoverUIState: ObservableObject {
+    @Published var activeTab: CalendarPopoverTab = .calendar
     @Published var showMonthPicker = false
     @Published var showQuickAdd = false
     @Published var showSettings = false
+    @Published var showWeatherCityPicker = false
     @Published var quickAddText = ""
     @Published var quickAddFeedback: String? = nil
 
     func closeSubpanels() -> Bool {
-        if showMonthPicker || showQuickAdd || showSettings {
+        if showMonthPicker || showQuickAdd || showSettings || showWeatherCityPicker {
             showMonthPicker = false
             showQuickAdd = false
             showSettings = false
+            showWeatherCityPicker = false
             quickAddFeedback = nil
             return true
         }
@@ -123,6 +131,7 @@ private struct CalendarGridCell: Identifiable {
 
 private struct CalendarPopoverView: View {
     @ObservedObject var data: CalendarDataManager
+    @ObservedObject var weather: WeatherDataManager
     @ObservedObject var ui: CalendarPopoverUIState
     let onClose: () -> Void
 
@@ -179,47 +188,56 @@ private struct CalendarPopoverView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            panelTabSwitcher
                 .padding(.horizontal, 14)
-                .padding(.top, 13)
-                .padding(.bottom, 9)
+                .padding(.top, 11)
+                .padding(.bottom, 6)
 
-            if ui.showSettings {
-                settingsView
+            if ui.activeTab == .weather {
+                WeatherPanelView(weather: weather, showCityPicker: $ui.showWeatherCityPicker)
             } else {
-                if ui.showQuickAdd {
-                    quickAddBar
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
-                }
+                headerBar
+                    .padding(.horizontal, 14)
+                    .padding(.top, 3)
+                    .padding(.bottom, 8)
 
-                if ui.showMonthPicker {
-                    monthYearPickerView
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 8)
+                if ui.showSettings {
+                    settingsView
                 } else {
-                    calendarGridSection
-                        .padding(.horizontal, 12)
-                }
-
-                Divider().opacity(0.45).padding(.horizontal, 14).padding(.top, 7)
-
-                selectedDateDetailCard
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        eventsAndRemindersSection
-                        holidaysSection
+                    if ui.showQuickAdd {
+                        quickAddBar
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.top, 8)
-                    .padding(.bottom, 12)
+
+                    if ui.showMonthPicker {
+                        monthYearPickerView
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 8)
+                    } else {
+                        calendarGridSection
+                            .padding(.horizontal, 12)
+                    }
+
+                    Divider().opacity(0.45).padding(.horizontal, 14).padding(.top, 7)
+
+                    selectedDateDetailCard
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            eventsAndRemindersSection
+                            holidaysSection
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                        .padding(.bottom, 12)
+                    }
                 }
             }
         }
-        .frame(width: 344, height: 590)
+        .frame(width: 344, height: 616)
         .onChange(of: ui.showQuickAdd) { shown in
             if shown {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -227,6 +245,81 @@ private struct CalendarPopoverView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Unified Panel Tab Switcher (Calendar / Weather)
+
+    private var panelTabSwitcher: some View {
+        let snap = weather.snapshot
+        let cond = snap.map { WeatherConditionInfo.from(code: $0.current.weatherCode, isDay: $0.current.isDay) }
+
+        return HStack(spacing: 4) {
+            panelTabButton(
+                tab: .calendar,
+                symbol: "calendar",
+                title: "日历",
+                badge: nil,
+                multicolor: false
+            )
+            panelTabButton(
+                tab: .weather,
+                symbol: cond?.symbolName ?? "cloud.sun.fill",
+                title: "天气",
+                badge: snap.map { weather.formatTemp($0.current.temperatureC) },
+                multicolor: true
+            )
+        }
+        .padding(3)
+        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    }
+
+    private func panelTabButton(
+        tab: CalendarPopoverTab,
+        symbol: String,
+        title: String,
+        badge: String?,
+        multicolor: Bool
+    ) -> some View {
+        let selected = (ui.activeTab == tab)
+        return Button {
+            withAnimation(.easeInOut(duration: 0.14)) {
+                ui.activeTab = tab
+                if tab == .weather {
+                    weather.refreshIfStale(maxAge: 900)
+                } else {
+                    data.reloadVisibleData()
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if multicolor {
+                    Image(systemName: symbol)
+                        .symbolRenderingMode(.multicolor)
+                        .font(.system(size: 11.5))
+                } else {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(selected ? .accentColor : .secondary)
+                }
+                Text(title)
+                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                    .foregroundColor(selected ? .primary : .secondary)
+                if let badge = badge {
+                    Text(badge)
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(selected ? .accentColor : .secondary)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(selected ? Color.primary.opacity(0.11) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Header
@@ -1236,14 +1329,17 @@ private struct CalendarPopoverView: View {
 
 final class CalendarMenuController: NSObject {
     private let statusItem: NSStatusItem
+    private let weatherStatusItem: NSStatusItem
     private let panel: GlassPopoverPanel
     private let hostingVC: NSHostingController<CalendarPopoverView>
     private let data = CalendarDataManager.shared
+    private let weather = WeatherDataManager.shared
     private let uiState = CalendarPopoverUIState()
 
     private var keyMonitor: Any?
     private var scrollMonitor: Any?
     private var lastScrollSwitchTime: TimeInterval = 0
+    private var lastAnchor: CalendarPopoverTab = .calendar
 
     var onWillOpen: (() -> Void)?
 
@@ -1251,9 +1347,17 @@ final class CalendarMenuController: NSObject {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.autosaveName = "com.local.mackit.calendar"
 
+        weatherStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        weatherStatusItem.autosaveName = "com.local.mackit.weather"
+
         var closeHandler: () -> Void = {}
         hostingVC = NSHostingController(
-            rootView: CalendarPopoverView(data: CalendarDataManager.shared, ui: CalendarPopoverUIState(), onClose: {})
+            rootView: CalendarPopoverView(
+                data: CalendarDataManager.shared,
+                weather: WeatherDataManager.shared,
+                ui: CalendarPopoverUIState(),
+                onClose: {}
+            )
         )
         panel = GlassPopoverPanel(contentViewController: hostingVC)
 
@@ -1262,7 +1366,7 @@ final class CalendarMenuController: NSObject {
         closeHandler = { [weak self] in
             self?.closePopover()
         }
-        hostingVC.rootView = CalendarPopoverView(data: data, ui: uiState, onClose: closeHandler)
+        hostingVC.rootView = CalendarPopoverView(data: data, weather: weather, ui: uiState, onClose: closeHandler)
 
         panel.onClose = { [weak self] in
             self?.removeInputMonitors()
@@ -1274,10 +1378,59 @@ final class CalendarMenuController: NSObject {
             btn.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
 
+        if let wBtn = weatherStatusItem.button {
+            wBtn.target = self
+            wBtn.action = #selector(handleWeatherClick)
+            wBtn.sendAction(on: [.leftMouseDown, .rightMouseUp])
+        }
+
         data.onMenuBarNeedsUpdate = { [weak self] in
             self?.updateStatusItemAppearance()
         }
+        weather.onStatusBarNeedsUpdate = { [weak self] in
+            self?.updateWeatherStatusItemAppearance()
+        }
         updateStatusItemAppearance()
+        updateWeatherStatusItemAppearance()
+    }
+
+    func updateWeatherStatusItemAppearance() {
+        weatherStatusItem.isVisible = weather.settings.showStatusBarIcon
+        guard let btn = weatherStatusItem.button else { return }
+
+        let symName: String
+        if let snap = weather.snapshot {
+            let cond = WeatherConditionInfo.from(code: snap.current.weatherCode, isDay: snap.current.isDay)
+            symName = cond.menuBarSymbolName
+            var tipParts = ["\(snap.cityName) · \(cond.label) \(weather.formatTemp(snap.current.temperatureC))"]
+            if let aq = snap.airQuality {
+                tipParts.append("AQI \(aq.aqiCN) (\(aq.levelLabel))")
+            }
+            if let alert = snap.alerts.first {
+                tipParts.append("⚠️ \(alert.title)（\(alert.timeWindow)）")
+            } else if !snap.precipSummary.isEmpty {
+                tipParts.append(snap.precipSummary)
+            }
+            btn.toolTip = tipParts.joined(separator: "\n")
+        } else {
+            symName = "cloud.sun"
+            btn.toolTip = "天气预报"
+        }
+
+        let cfg = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        let img = NSImage(systemSymbolName: symName, accessibilityDescription: "天气")?
+            .withSymbolConfiguration(cfg)
+            ?? NSImage(systemSymbolName: "cloud.sun", accessibilityDescription: "天气")
+        img?.isTemplate = true
+        btn.image = img
+
+        if weather.settings.showTempInStatusBar, let snap = weather.snapshot {
+            btn.imagePosition = .imageLeading
+            btn.title = " " + weather.formatTemp(snap.current.temperatureC)
+        } else {
+            btn.imagePosition = .imageOnly
+            btn.title = ""
+        }
     }
 
     func updateStatusItemAppearance() {
@@ -1323,12 +1476,85 @@ final class CalendarMenuController: NSObject {
         }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if panel.isShown {
+        if panel.isShown && lastAnchor == .calendar {
             closePopover()
             return
         }
         if now - panel.lastGlobalCloseTime < 0.08 { return }
-        openPopover()
+        openPopover(tab: .calendar)
+    }
+
+    @objc private func handleWeatherClick() {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .rightMouseUp {
+            closePopover()
+            showWeatherContextMenu()
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if panel.isShown && lastAnchor == .weather {
+            closePopover()
+            return
+        }
+        if now - panel.lastGlobalCloseTime < 0.08 { return }
+        openPopover(tab: .weather)
+    }
+
+    private func showWeatherContextMenu() {
+        let menu = NSMenu()
+
+        if let snap = weather.snapshot {
+            let cond = WeatherConditionInfo.from(code: snap.current.weatherCode, isDay: snap.current.isDay)
+            let header = NSMenuItem(
+                title: "\(snap.cityName) · \(cond.label) \(weather.formatTemp(snap.current.temperatureC))",
+                action: nil,
+                keyEquivalent: ""
+            )
+            header.isEnabled = false
+            menu.addItem(header)
+            menu.addItem(.separator())
+        }
+
+        let openItem = NSMenuItem(title: "打开天气预报面板", action: #selector(openWeatherTab), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+
+        let refreshItem = NSMenuItem(title: "刷新天气", action: #selector(refreshWeather), keyEquivalent: "")
+        refreshItem.target = self
+        menu.addItem(refreshItem)
+
+        menu.addItem(.separator())
+
+        let unitTitle = weather.settings.useCelsius ? "切换为华氏度 (℉)" : "切换为摄氏度 (℃)"
+        let unitItem = NSMenuItem(title: unitTitle, action: #selector(toggleWeatherUnit), keyEquivalent: "")
+        unitItem.target = self
+        menu.addItem(unitItem)
+
+        let tempItem = NSMenuItem(title: "状态栏显示温度", action: #selector(toggleWeatherTempInBar), keyEquivalent: "")
+        tempItem.target = self
+        tempItem.state = weather.settings.showTempInStatusBar ? .on : .off
+        menu.addItem(tempItem)
+
+        weatherStatusItem.menu = menu
+        weatherStatusItem.button?.performClick(nil)
+        weatherStatusItem.menu = nil
+    }
+
+    @objc private func openWeatherTab() {
+        openPopover(tab: .weather)
+    }
+
+    @objc private func refreshWeather() {
+        weather.refresh(force: true)
+    }
+
+    @objc private func toggleWeatherUnit() {
+        weather.settings.useCelsius.toggle()
+    }
+
+    @objc private func toggleWeatherTempInBar() {
+        weather.settings.showTempInStatusBar.toggle()
     }
 
     private func showContextMenu() {
@@ -1392,7 +1618,7 @@ final class CalendarMenuController: NSObject {
     }
 
     @objc private func openQuickAdd() {
-        openPopover()
+        openPopover(tab: .calendar)
         uiState.showSettings = false
         uiState.showMonthPicker = false
         uiState.showQuickAdd = true
@@ -1411,15 +1637,24 @@ final class CalendarMenuController: NSObject {
         if panel.isShown {
             closePopover()
         } else {
-            openPopover()
+            openPopover(tab: .calendar)
         }
     }
 
-    private func openPopover() {
-        guard let btn = statusItem.button else { return }
+    private func openPopover(tab: CalendarPopoverTab = .calendar) {
+        let targetBtn: NSStatusBarButton? = (tab == .weather)
+            ? (weatherStatusItem.button ?? statusItem.button)
+            : statusItem.button
+        guard let btn = targetBtn else { return }
         onWillOpen?()
-        data.reloadVisibleData()
-        panel.show(relativeTo: btn, size: NSSize(width: 344, height: 590))
+        lastAnchor = tab
+        uiState.activeTab = tab
+        if tab == .weather {
+            weather.refreshIfStale(maxAge: 900)
+        } else {
+            data.reloadVisibleData()
+        }
+        panel.show(relativeTo: btn, size: NSSize(width: 344, height: 616))
         installInputMonitors()
     }
 
@@ -1449,6 +1684,9 @@ final class CalendarMenuController: NSObject {
             if self.panel.firstResponder is NSTextView {
                 return ev
             }
+
+            // Calendar navigation shortcuts only apply on the Calendar tab
+            guard self.uiState.activeTab == .calendar else { return ev }
 
             let cmd = ev.modifierFlags.contains(.command)
             switch ev.keyCode {
@@ -1493,7 +1731,7 @@ final class CalendarMenuController: NSObject {
 
         scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] ev in
             guard let self = self, self.panel.isShown, ev.window === self.panel else { return ev }
-            guard !self.uiState.showSettings && !self.uiState.showMonthPicker else { return ev }
+            guard self.uiState.activeTab == .calendar && !self.uiState.showSettings && !self.uiState.showMonthPicker else { return ev }
 
             // Only intercept wheel gestures over the upper calendar grid (y > 260 in flipped Cocoa bottom-origin coords)
             let loc = ev.locationInWindow

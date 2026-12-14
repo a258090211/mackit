@@ -126,6 +126,7 @@ enum MouseClickAction: String, Codable, CaseIterable, Identifiable {
 enum MouseHoldScrollAction: String, Codable, CaseIterable, Identifiable {
     case none = "none"
     case switchSpaces = "switchSpaces"
+    case switchBetterStageTabs = "switchBetterStageTabs"
     case zoom = "zoom"
     case horizontalScroll = "horizontalScroll"
 
@@ -134,6 +135,7 @@ enum MouseHoldScrollAction: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .none: return "无"
         case .switchSpaces: return "左右切换桌面空间"
+        case .switchBetterStageTabs: return "BetterStage 切换标签页"
         case .zoom: return "缩放 (⌘+/⌘-)"
         case .horizontalScroll: return "横向滚动"
         }
@@ -209,6 +211,9 @@ final class MouseFixEngine: ObservableObject {
     private var heldButtonDidScroll: Bool = false
     private var lastSpaceSwitchTime: TimeInterval = 0
     private var lastZoomTime: TimeInterval = 0
+    private var lastTabSwitchTime: TimeInterval = 0
+    private var tabSwitchAccumulator: Double = 0
+    private var cachedBetterStageTabKeys: (prev: (CGKeyCode, CGEventFlags), next: (CGKeyCode, CGEventFlags), fetchedAt: TimeInterval)? = nil
 
     private init() {
         if let data = UserDefaults.standard.data(forKey: storageKey),
@@ -344,6 +349,7 @@ final class MouseFixEngine: ObservableObject {
             if let map = mapping(for: btn), (map.clickAction != .none || map.holdScrollAction != .none) {
                 heldButtonNumber = btn
                 heldButtonDidScroll = false
+                tabSwitchAccumulator = 0
                 return nil
             }
             return Unmanaged.passUnretained(event)
@@ -356,6 +362,7 @@ final class MouseFixEngine: ObservableObject {
                 let loc = event.location
                 heldButtonNumber = nil
                 heldButtonDidScroll = false
+                tabSwitchAccumulator = 0
                 if DockSwipeSimulator.shared.active {
                     DockSwipeSimulator.shared.endGesture()
                 }
@@ -396,6 +403,29 @@ final class MouseFixEngine: ObservableObject {
                     if abs(dy) > 0.05 {
                         // Native DockSwipe gesture (tracks scroll wheel fluidly & supports instant mid-swipe reversal)
                         DockSwipeSimulator.shared.feedScroll(delta: dir)
+                    }
+                    return nil
+                case .switchBetterStageTabs:
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if isContinuous == 0 {
+                        // Discrete notched wheel: 1 notch = 1 tab switch, ignore rapid bounce within cooldown
+                        if now - lastTabSwitchTime >= 0.18 && abs(dy) > 0.05 {
+                            lastTabSwitchTime = now
+                            triggerBetterStageTabSwitch(next: dir < 0)
+                        }
+                    } else {
+                        // Continuous / high-res wheel: ignore tail events during cooldown to prevent double-jumps
+                        guard now - lastTabSwitchTime >= 0.22 else { return nil }
+                        if (tabSwitchAccumulator > 0 && dir < 0) || (tabSwitchAccumulator < 0 && dir > 0) {
+                            tabSwitchAccumulator = 0
+                        }
+                        tabSwitchAccumulator += dir
+                        if abs(tabSwitchAccumulator) >= 45.0 {
+                            let goNext = tabSwitchAccumulator < 0
+                            tabSwitchAccumulator = 0
+                            lastTabSwitchTime = now
+                            triggerBetterStageTabSwitch(next: goNext)
+                        }
                     }
                     return nil
                 case .zoom:
@@ -710,5 +740,72 @@ final class MouseFixEngine: ObservableObject {
         DispatchQueue.main.async {
             self.postSessionKey(keyCode: keyCode, flags: flags)
         }
+    }
+
+    // MARK: - BetterStageReplica Tab Switching
+
+    private func triggerBetterStageTabSwitch(next: Bool) {
+        let keys = resolveBetterStageTabKeys()
+        let chosen = next ? keys.next : keys.prev
+        triggerKey(keyCode: chosen.0, flags: chosen.1)
+    }
+
+    /// Reads BetterStageReplica's tab-switching shortcuts (`tab--1` / `tab-1`) from its preferences,
+    /// falling back to its default Standard preset (`⌃⌥[` / `⌃⌥]`).
+    private func resolveBetterStageTabKeys() -> (prev: (CGKeyCode, CGEventFlags), next: (CGKeyCode, CGEventFlags)) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = cachedBetterStageTabKeys, now - cached.fetchedAt < 2.0 {
+            return (cached.prev, cached.next)
+        }
+
+        let defaultFlags: CGEventFlags = [.maskControl, .maskAlternate]
+        var prevKey: (CGKeyCode, CGEventFlags) = (33, defaultFlags) // ⌃⌥[
+        var nextKey: (CGKeyCode, CGEventFlags) = (30, defaultFlags) // ⌃⌥]
+
+        if let suite = UserDefaults(suiteName: "local.betterstage.replica"),
+           let data = suite.data(forKey: "productOptions"),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let bindings = root["bindings"] as? [String: Any] {
+                if let prev = parseBetterStageBinding(bindings["tab--1"]) {
+                    prevKey = prev
+                }
+                if let next = parseBetterStageBinding(bindings["tab-1"]) {
+                    nextKey = next
+                }
+            }
+        }
+
+        cachedBetterStageTabKeys = (prev: prevKey, next: nextKey, fetchedAt: now)
+        return (prevKey, nextKey)
+    }
+
+    private func parseBetterStageBinding(_ raw: Any?) -> (CGKeyCode, CGEventFlags)? {
+        guard let dict = raw as? [String: Any],
+              let keyDict = dict["key"] as? [String: Any],
+              let codeNum = keyDict["code"] as? NSNumber,
+              let flagsNum = keyDict["flags"] as? NSNumber else {
+            return nil
+        }
+        let keyCode = CGKeyCode(codeNum.uint16Value)
+        let rawFlags = flagsNum.uint64Value
+        let cgFlags = betterStageFlagsToCGEventFlags(rawFlags)
+        return (keyCode, cgFlags)
+    }
+
+    private func betterStageFlagsToCGEventFlags(_ raw: UInt64) -> CGEventFlags {
+        var flags: CGEventFlags = []
+        // Support both NSEvent/CGEvent modifier bits (0x20000...0x100000) and Carbon bits (0x100...0x1000)
+        if (raw & 0x001E_0000) != 0 {
+            if (raw & UInt64(CGEventFlags.maskCommand.rawValue)) != 0 { flags.insert(.maskCommand) }
+            if (raw & UInt64(CGEventFlags.maskShift.rawValue)) != 0 { flags.insert(.maskShift) }
+            if (raw & UInt64(CGEventFlags.maskAlternate.rawValue)) != 0 { flags.insert(.maskAlternate) }
+            if (raw & UInt64(CGEventFlags.maskControl.rawValue)) != 0 { flags.insert(.maskControl) }
+        } else {
+            if (raw & 0x0100) != 0 { flags.insert(.maskCommand) }   // cmdKey
+            if (raw & 0x0200) != 0 { flags.insert(.maskShift) }     // shiftKey
+            if (raw & 0x0800) != 0 { flags.insert(.maskAlternate) } // optionKey
+            if (raw & 0x1000) != 0 { flags.insert(.maskControl) }   // controlKey
+        }
+        return flags
     }
 }
