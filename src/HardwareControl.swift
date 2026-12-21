@@ -11,6 +11,12 @@ struct DisplayEntry: Identifiable, Equatable {
     let m1ddcIndex: Int
     var brightness: Double
     var usesDDC: Bool
+    var volume: Double? = nil
+    var isMuted: Bool = false
+    var inputSource: UInt16? = nil
+    var supportsEDR: Bool = false
+    var maxEDRHeadroom: Double = 1.0
+    var edrBoost: Double = 1.0
 }
 
 final class HardwareControl {
@@ -61,7 +67,11 @@ final class HardwareControl {
     private var ddcSupportCache: [CGDirectDisplayID: Bool] = [:]
     private var ddcNativeCache: [CGDirectDisplayID: Bool] = [:]
     private var ddcValues: [CGDirectDisplayID: Double] = [:]
+    private var ddcVolumeValues: [CGDirectDisplayID: Double] = [:]
+    private var ddcMuteValues: [CGDirectDisplayID: Bool] = [:]
+    private var ddcInputValues: [CGDirectDisplayID: UInt16] = [:]
     private var ddcDebounceWork: [CGDirectDisplayID: DispatchWorkItem] = [:]
+    private var ddcVolumeDebounceWork: [CGDirectDisplayID: DispatchWorkItem] = [:]
 
     // MARK: - Clean Mode
     private var cleanWindows: [CleanWindow] = []
@@ -74,9 +84,14 @@ final class HardwareControl {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.ddcSupportCache.removeAll()
-            self?.ddcNativeCache.removeAll()
+            guard let self else { return }
+            self.ddcSupportCache.removeAll()
+            self.ddcNativeCache.removeAll()
+            self.ddcVolumeValues.removeAll()
+            self.ddcMuteValues.removeAll()
+            self.ddcInputValues.removeAll()
             NativeDDC.shared.invalidateCache()
+            self.pruneStaleDimmerWindows()
         }
     }
 
@@ -183,6 +198,9 @@ final class HardwareControl {
             let dispID = CGDirectDisplayID(num.uint32Value)
             let isBuiltin = CGDisplayIsBuiltin(dispID) != 0
             let name = screen.localizedName
+            let maxPotentialEDR = Double(screen.maximumPotentialExtendedDynamicRangeColorComponentValue)
+            let supportsEDR = maxPotentialEDR > 1.05
+            let currentBoost = ExtraBrightnessManager.shared.currentBoost(for: dispID)
             if isBuiltin {
                 result.append(DisplayEntry(
                     id: dispID,
@@ -190,7 +208,13 @@ final class HardwareControl {
                     name: name,
                     m1ddcIndex: idx + 1,
                     brightness: builtinGet(dispID),
-                    usesDDC: false
+                    usesDDC: false,
+                    volume: nil,
+                    isMuted: false,
+                    inputSource: nil,
+                    supportsEDR: supportsEDR,
+                    maxEDRHeadroom: max(1.0, maxPotentialEDR),
+                    edrBoost: currentBoost
                 ))
             } else {
                 let usesDDC = ddcSupportCache[dispID] ?? false
@@ -201,7 +225,13 @@ final class HardwareControl {
                     name: name,
                     m1ddcIndex: idx + 1,
                     brightness: val,
-                    usesDDC: usesDDC
+                    usesDDC: usesDDC,
+                    volume: usesDDC ? ddcVolumeValues[dispID] : nil,
+                    isMuted: ddcMuteValues[dispID] ?? false,
+                    inputSource: usesDDC ? ddcInputValues[dispID] : nil,
+                    supportsEDR: supportsEDR,
+                    maxEDRHeadroom: max(1.0, maxPotentialEDR),
+                    edrBoost: currentBoost
                 ))
             }
         }
@@ -229,6 +259,37 @@ final class HardwareControl {
                             self.ddcNativeCache[d.id] = true
                             self.ddcValues[d.id] = max(0, min(100, val.percent))
                             anyChanged = true
+                        }
+                        // Probe optional volume, mute, and input source on the same serial DDC queue
+                        let auxGroup = DispatchGroup()
+                        auxGroup.enter()
+                        NativeDDC.shared.readVCP(displayID: d.id, code: .volume) { vol in
+                            if let vol {
+                                DispatchQueue.main.async {
+                                    self.ddcVolumeValues[d.id] = max(0, min(100, vol.percent))
+                                }
+                            }
+                            auxGroup.leave()
+                        }
+                        auxGroup.enter()
+                        NativeDDC.shared.readVCP(displayID: d.id, code: .audioMute) { mute in
+                            if let mute {
+                                DispatchQueue.main.async {
+                                    self.ddcMuteValues[d.id] = (mute.current == 1)
+                                }
+                            }
+                            auxGroup.leave()
+                        }
+                        auxGroup.enter()
+                        NativeDDC.shared.readVCP(displayID: d.id, code: .inputSource) { src in
+                            if let src {
+                                DispatchQueue.main.async {
+                                    self.ddcInputValues[d.id] = src.current & 0xFF
+                                }
+                            }
+                            auxGroup.leave()
+                        }
+                        auxGroup.notify(queue: .main) {
                             group.leave()
                         }
                     } else {
@@ -295,6 +356,10 @@ final class HardwareControl {
         }
     }
 
+    func brightnessRange(for entry: DisplayEntry) -> ClosedRange<Double> {
+        return (entry.isBuiltin || entry.usesDDC) ? (0...100) : (15...100)
+    }
+
     func setDisplayBrightness(_ entry: DisplayEntry, percent: Double) {
         if entry.isBuiltin {
             builtinSet(entry.id, percent: percent)
@@ -303,6 +368,8 @@ final class HardwareControl {
         if ddcSupportCache[entry.id] == true {
             let clamped = max(0, min(100, percent)).rounded()
             ddcValues[entry.id] = clamped
+            clearSoftwareDimmer(displayID: entry.id)
+
             ddcDebounceWork[entry.id]?.cancel()
             let useNative = ddcNativeCache[entry.id] == true
             let work = DispatchWorkItem {
@@ -324,14 +391,75 @@ final class HardwareControl {
         }
     }
 
+    func setDisplayVolume(_ entry: DisplayEntry, percent: Double) {
+        guard !entry.isBuiltin, ddcSupportCache[entry.id] == true else { return }
+        let clamped = max(0, min(100, percent)).rounded()
+        ddcVolumeValues[entry.id] = clamped
+        if clamped > 0 && ddcMuteValues[entry.id] == true {
+            ddcMuteValues[entry.id] = false
+            if ddcNativeCache[entry.id] == true {
+                NativeDDC.shared.writeVCPRaw(displayID: entry.id, code: .audioMute, value: 2)
+            }
+        }
+        ddcVolumeDebounceWork[entry.id]?.cancel()
+        let useNative = ddcNativeCache[entry.id] == true
+        let work = DispatchWorkItem {
+            if useNative {
+                NativeDDC.shared.writeVCP(displayID: entry.id, code: .volume, percent: clamped)
+            } else {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
+                proc.arguments = ["display", "\(entry.m1ddcIndex)", "set", "volume", "\(Int(clamped))"]
+                proc.standardOutput = FileHandle.nullDevice
+                proc.standardError = FileHandle.nullDevice
+                try? proc.run()
+            }
+        }
+        ddcVolumeDebounceWork[entry.id] = work
+        DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + 0.05, execute: work)
+    }
+
+    @discardableResult
+    func toggleDisplayMute(_ entry: DisplayEntry) -> Bool {
+        guard !entry.isBuiltin, ddcSupportCache[entry.id] == true else { return false }
+        let nextMuted = !(ddcMuteValues[entry.id] ?? false)
+        ddcMuteValues[entry.id] = nextMuted
+        if ddcNativeCache[entry.id] == true {
+            NativeDDC.shared.writeVCPRaw(displayID: entry.id, code: .audioMute, value: nextMuted ? 1 : 2)
+        } else {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
+            proc.arguments = ["display", "\(entry.m1ddcIndex)", "set", "mute", nextMuted ? "on" : "off"]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
+        }
+        return nextMuted
+    }
+
+    func setDisplayInputSource(_ entry: DisplayEntry, source: NativeDDC.InputSource) {
+        guard !entry.isBuiltin, ddcSupportCache[entry.id] == true else { return }
+        ddcInputValues[entry.id] = source.rawValue
+        if ddcNativeCache[entry.id] == true {
+            NativeDDC.shared.writeVCPRaw(displayID: entry.id, code: .inputSource, value: source.rawValue)
+        } else {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/m1ddc")
+            proc.arguments = ["display", "\(entry.m1ddcIndex)", "set", "input", "\(source.rawValue)"]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try? proc.run()
+        }
+    }
+
     /// Adjusts the primary (built-in preferred, else main) display brightness by `delta` percent.
     /// Used by menu bar scroll-wheel gesture.
     @discardableResult
     func adjustPrimaryBrightness(delta: Double) -> Double? {
         let displays = listDisplays()
         guard let target = displays.first(where: { $0.isBuiltin }) ?? displays.first else { return nil }
-        let minVal: Double = (target.isBuiltin || target.usesDDC) ? 0 : 15
-        let next = max(minVal, min(100, (target.brightness + delta).rounded()))
+        let range = brightnessRange(for: target)
+        let next = max(range.lowerBound, min(range.upperBound, (target.brightness + delta).rounded()))
         setDisplayBrightness(target, percent: next)
         return next
     }
@@ -341,15 +469,21 @@ final class HardwareControl {
         dimmerValues[displayID] = clamped
 
         if clamped >= 99.5 {
-            if let win = dimmerWindows.removeValue(forKey: displayID) {
-                win.orderOut(nil)
-            }
+            clearSoftwareDimmer(displayID: displayID)
             return
         }
-
         let alpha = CGFloat(100.0 - clamped) / 100.0
+        setSoftwareDimmerAlpha(displayID: displayID, alpha: alpha)
+    }
+
+    private func setSoftwareDimmerAlpha(displayID: CGDirectDisplayID, alpha: CGFloat) {
+        let clampedAlpha = max(0, min(0.85, alpha))
+        if clampedAlpha <= 0.005 {
+            clearSoftwareDimmer(displayID: displayID)
+            return
+        }
         if let win = dimmerWindows[displayID] {
-            win.backgroundColor = NSColor.black.withAlphaComponent(alpha)
+            win.backgroundColor = NSColor.black.withAlphaComponent(clampedAlpha)
             return
         }
 
@@ -365,14 +499,40 @@ final class HardwareControl {
             defer: false
         )
         win.setFrame(screen.frame, display: true)
-        win.backgroundColor = NSColor.black.withAlphaComponent(alpha)
+        win.backgroundColor = NSColor.black.withAlphaComponent(clampedAlpha)
         win.isOpaque = false
         win.hasShadow = false
         win.ignoresMouseEvents = true
+        win.sharingType = .none
         win.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)))
         win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         win.orderFrontRegardless()
         dimmerWindows[displayID] = win
+    }
+
+    private func clearSoftwareDimmer(displayID: CGDirectDisplayID) {
+        if let win = dimmerWindows.removeValue(forKey: displayID) {
+            win.orderOut(nil)
+        }
+    }
+
+    private func pruneStaleDimmerWindows() {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        let activeIDs = Set(NSScreen.screens.compactMap { screen -> CGDirectDisplayID? in
+            (screen.deviceDescription[key] as? NSNumber).map { CGDirectDisplayID($0.uint32Value) }
+        })
+        for (dispID, win) in dimmerWindows where !activeIDs.contains(dispID) {
+            win.orderOut(nil)
+            dimmerWindows.removeValue(forKey: dispID)
+        }
+    }
+
+    func cleanupDisplayOverlays() {
+        for (_, win) in dimmerWindows {
+            win.orderOut(nil)
+        }
+        dimmerWindows.removeAll()
+        ExtraBrightnessManager.shared.disableAll()
     }
 
     // MARK: - Keyboard Backlight (CoreBrightness with Dynamic ID)

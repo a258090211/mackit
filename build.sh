@@ -23,9 +23,10 @@ echo "==> Compiling MacKit..."
 swiftc -O \
   -target "$(uname -m)-apple-macos13.0" \
   "$PROJECT_DIR/src/SingleInstanceGuard.swift" \
-  "$PROJECT_DIR/src/CarbonHotKey.swift" \
   "$PROJECT_DIR/src/NativeDDC.swift" \
   "$PROJECT_DIR/src/GlassPopoverPanel.swift" \
+  "$PROJECT_DIR/src/PanelDesignSystem.swift" \
+  "$PROJECT_DIR/src/DisplayEnhancements.swift" \
   "$PROJECT_DIR/src/HardwareControl.swift" \
   "$PROJECT_DIR/src/LogitechButtonDiverter.swift" \
   "$PROJECT_DIR/src/DockSwipeSimulator.swift" \
@@ -39,12 +40,11 @@ swiftc -O \
   "$PROJECT_DIR/src/WeatherEngine.swift" \
   "$PROJECT_DIR/src/WeatherView.swift" \
   "$PROJECT_DIR/src/CalendarPopover.swift" \
-  "$PROJECT_DIR/src/MiniLaunchpad.swift" \
   "$PROJECT_DIR/src/MolePopover.swift" \
   "$PROJECT_DIR/src/ControlCenterPopover.swift" \
   "$PROJECT_DIR/src/main.swift" \
   -o "$BIN_PATH" \
-  -framework Cocoa -framework SwiftUI -framework EventKit -framework CoreGraphics -framework IOKit -framework Carbon
+  -framework Cocoa -framework SwiftUI -framework EventKit -framework CoreGraphics -framework IOKit -framework Carbon -framework Metal -framework QuartzCore
 
 echo "==> Signing MacKit.app..."
 if security find-identity -v -p codesigning | grep -q "aerospace-codesign-certificate"; then

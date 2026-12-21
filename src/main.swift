@@ -31,49 +31,18 @@ final class MacKitAppDelegate: NSObject, NSApplicationDelegate {
         controlCenter.onWillOpen = { [weak self] in
             self?.calendar.closePopover()
             self?.sysMonitor.closePopover()
-            MiniLaunchpadController.shared.hide()
         }
         calendar.onWillOpen = { [weak self] in
             self?.controlCenter.closePopover()
             self?.sysMonitor.closePopover()
-            MiniLaunchpadController.shared.hide()
         }
         sysMonitor.onWillOpen = { [weak self] in
             self?.controlCenter.closePopover()
             self?.calendar.closePopover()
-            MiniLaunchpadController.shared.hide()
         }
 
         // Restore persistent always-on caffeinate if previously enabled
         HardwareControl.shared.restoreCaffeinateIfNeeded()
-
-        // Preload Mini Launchpad app catalog in background for instant popup
-        MiniLaunchpadController.shared.preload()
-
-        // Zero-Accessibility global hotkeys (Carbon)
-        GlobalHotKeyManager.shared.onTrigger = { [weak self] action in
-            switch action {
-            case .toggleMiniLaunchpad:
-                self?.controlCenter.closePopover()
-                self?.calendar.closePopover()
-                self?.sysMonitor.closePopover()
-                MiniLaunchpadController.shared.toggle()
-            case .toggleCalendar:
-                self?.controlCenter.closePopover()
-                self?.sysMonitor.closePopover()
-                MiniLaunchpadController.shared.hide()
-                self?.calendar.togglePopover()
-            case .toggleCaffeinate:
-                HardwareControl.shared.toggleCaffeinate()
-            case .startCleanMode:
-                self?.controlCenter.closePopover()
-                self?.calendar.closePopover()
-                self?.sysMonitor.closePopover()
-                MiniLaunchpadController.shared.hide()
-                HardwareControl.shared.startCleanMode()
-            }
-        }
-        GlobalHotKeyManager.shared.start()
 
         // Start MouseFix engine if Accessibility permission is already granted
         MouseFixEngine.shared.start()
@@ -98,6 +67,7 @@ final class MacKitAppDelegate: NSObject, NSApplicationDelegate {
         accessibilityPollTimer = nil
         MoleModel.shared.stopPreview()
         MoleModel.shared.stopInstall()
+        HardwareControl.shared.cleanupDisplayOverlays()
         HardwareControl.shared.stopCaffeinate(clearPersistence: false)
         MouseFixEngine.shared.stop()
         LogitechButtonDiverter.shared.restoreNativeBehavior()

@@ -56,14 +56,14 @@ struct MouseSettingsInlineView: View {
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
             }
 
-            Picker("", selection: $selectedTab) {
-                Text("滚动").tag(0)
-                Text("按键映射").tag(1)
-                Text("指针").tag(2)
-            }
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .labelsHidden()
+            PanelSecondaryTabBar(
+                items: [
+                    PanelSecondaryTabItem(value: 0, title: "滚动"),
+                    PanelSecondaryTabItem(value: 1, title: "按键映射"),
+                    PanelSecondaryTabItem(value: 2, title: "指针")
+                ],
+                selection: $selectedTab
+            )
 
             Group {
                 if selectedTab == 0 {
@@ -81,7 +81,7 @@ struct MouseSettingsInlineView: View {
                 Button("恢复默认") {
                     engine.resetDefaults()
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.panelHover(cornerRadius: 6, washInset: 3))
                 .font(.system(size: 10.5))
                 .foregroundColor(.secondary)
 
@@ -147,16 +147,21 @@ struct MouseSettingsInlineView: View {
                         Text("倍率")
                             .font(.system(size: 10.5))
                             .foregroundColor(.secondary)
-                        Slider(value: $engine.config.customSpeed, in: 0.4...3.0, step: 0.1)
-                            .controlSize(.mini)
+                        PanelCapsuleSlider(
+                            value: $engine.config.customSpeed,
+                            range: 0.4...3.0,
+                            step: 0.1,
+                            variant: .slim
+                        )
                         Text(String(format: "%.1fx", engine.config.customSpeed))
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .monospacedDigit()
                             .frame(width: 34, alignment: .trailing)
                     }
                 }
             }
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+            .panelCardSurface(cornerRadius: PanelMetrics.cardCorner)
 
             VStack(spacing: 6) {
                 HStack {
@@ -171,7 +176,7 @@ struct MouseSettingsInlineView: View {
                 modifierRow("极速滚动", selection: $engine.config.modSwift)
             }
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+            .panelCardSurface(cornerRadius: PanelMetrics.cardCorner)
         }
     }
 
@@ -181,7 +186,7 @@ struct MouseSettingsInlineView: View {
                 settingToggle("启用按键重映射", isOn: $engine.config.buttonsEnabled)
             }
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+            .panelCardSurface(cornerRadius: PanelMetrics.cardCorner)
 
             buttonCard("中键（Button 3）", mapping: $engine.config.button3)
             buttonCard("侧键 4（后退键）", mapping: $engine.config.button4)
@@ -202,26 +207,36 @@ struct MouseSettingsInlineView: View {
                         Text("加速度")
                             .font(.system(size: 11))
                             .frame(width: 42, alignment: .leading)
-                        Slider(value: $engine.config.pointerAcceleration, in: 0.0...2.5, step: 0.05)
-                            .controlSize(.mini)
+                        PanelCapsuleSlider(
+                            value: $engine.config.pointerAcceleration,
+                            range: 0.0...2.5,
+                            step: 0.05,
+                            variant: .slim
+                        )
                         Text(String(format: "%.2f", engine.config.pointerAcceleration))
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .monospacedDigit()
                             .frame(width: 36, alignment: .trailing)
                     }
                     HStack(spacing: 6) {
                         Text("灵敏度")
                             .font(.system(size: 11))
                             .frame(width: 42, alignment: .leading)
-                        Slider(value: $engine.config.pointerSensitivity, in: 0.4...2.0, step: 0.05)
-                            .controlSize(.mini)
+                        PanelCapsuleSlider(
+                            value: $engine.config.pointerSensitivity,
+                            range: 0.4...2.0,
+                            step: 0.05,
+                            variant: .slim
+                        )
                         Text(String(format: "%.2fx", engine.config.pointerSensitivity))
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .monospacedDigit()
                             .frame(width: 36, alignment: .trailing)
                     }
                 }
             }
             .padding(10)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
+            .panelCardSurface(cornerRadius: PanelMetrics.cardCorner)
         }
     }
 
@@ -293,7 +308,7 @@ struct MouseSettingsInlineView: View {
             }
         }
         .padding(9)
-        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
+        .panelCardSurface(cornerRadius: PanelMetrics.cardCorner)
     }
 
     @ViewBuilder

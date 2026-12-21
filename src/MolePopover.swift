@@ -1112,24 +1112,26 @@ struct MolePopoverView: View {
             if !model.isInstalled {
                 notInstalledView
             } else {
-                Picker("", selection: $selectedTab) {
-                    Text("清理").tag(0)
-                    Text("卸载").tag(1)
-                    Text("记录").tag(2)
-                    Text("配置").tag(3)
-                }
-                .pickerStyle(.segmented)
-                .controlSize(.small)
-                .labelsHidden()
+                PanelSecondaryTabBar(
+                    items: [
+                        PanelSecondaryTabItem(value: 0, title: "清理"),
+                        PanelSecondaryTabItem(value: 1, title: "卸载"),
+                        PanelSecondaryTabItem(value: 2, title: "记录"),
+                        PanelSecondaryTabItem(value: 3, title: "配置")
+                    ],
+                    selection: $selectedTab
+                )
 
-                if selectedTab == 0 {
-                    actionsTab
-                } else if selectedTab == 1 {
-                    uninstallTab
-                } else if selectedTab == 2 {
-                    historyTab
-                } else {
-                    settingsTab
+                Group {
+                    if selectedTab == 0 {
+                        actionsTab
+                    } else if selectedTab == 1 {
+                        uninstallTab
+                    } else if selectedTab == 2 {
+                        historyTab
+                    } else {
+                        settingsTab
+                    }
                 }
             }
         }

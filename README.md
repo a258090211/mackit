@@ -6,10 +6,11 @@
 
 ### 1. 快捷控制中心（菜单栏开关图标）
 - **防休眠（防息屏锁屏 / 仅防系统休眠）**：基于原生 IOKit `IOPMAssertion`，默认启用「防息屏锁屏」（`PreventUserIdleDisplaySleep`）防止自动息屏与锁屏，支持一键切换「仅防系统休眠」，提供常驻（重启自动恢复）及 `30m / 1h / 2h` 定时。
-- **多显示器亮度实时滑块 + 状态栏滚轮调节**：
-  - 内建屏：基于 `DisplayServices` 实时调节 `0%–100%`。
-  - 外接屏：优先使用内置纯 Swift 原生 Apple Silicon `IOAVService` DDC/CI 硬件调光（无需安装 `m1ddc`），支持热插拔自动刷新；次选 `m1ddc` 回退；不支持 DDC 的外接屏自动回退为同进程穿透遮罩实时调光（`15%–100%`，恢复 `100%` 时自动销毁遮罩窗口，零闪烁）。
-  - 菜单栏控制中心图标支持**直接滚动滚轮**快速微调主屏亮度。
+- **多显示器亮度、DDC 音量/输入源、XDR 超亮与 HiDPI**：
+  - 内建屏：基于 `DisplayServices` 实时调节 `0%–100%`；支持 XDR/HDR 屏幕零待机 GPU 开销的 **超亮模式（EDR Headroom）**，可突破 100% SDR 亮度上限。
+  - 外接屏：优先使用内置纯 Swift 原生 Apple Silicon `IOAVService` DDC/CI 硬件控制（无需安装 `m1ddc`），支持亮度、音量/静音与输入源（DP/HDMI/USB-C 等）一键切换；不支持 DDC 的外接屏自动回退为同进程穿透遮罩调光（`15%–100%`，不影响截屏）。
+  - 菜单栏控制中心图标支持**直接滚动滚轮**快速微调主屏亮度；支持外接屏实时分辨率切换与 HiDPI 平滑缩放配置一键注入/还原。
+- **系统视觉快捷开关**：一键切换深色模式、夜览（Night Shift）与原彩显示（True Tone），零额外权限。
 - **键盘背光实时滑块**：基于 `CoreBrightness` 动态获取硬件键盘 ID，支持一键开关、滑块无级调节及「自动」恢复系统环境光调节。
 - **Finder 常用切换**：一键隐藏/显示桌面图标、显示/隐藏系统隐藏文件。
 - **屏幕清洁模式**：全屏纯黑覆盖所有显示器、隐藏光标并屏蔽常规键鼠误触，连按 3 次 `Esc` 或按 `⌘Q` 退出。
@@ -56,9 +57,10 @@
 └── src/
     ├── main.swift                 # 应用入口、单实例锁与各菜单栏模块编排
     ├── SingleInstanceGuard.swift  # 基于 Bundle ID 隔离的 flock 单实例互斥锁
-    ├── CarbonHotKey.swift         # 零辅助功能权限 Carbon 全局热键引擎
-    ├── NativeDDC.swift            # 纯 Swift 原生 Apple Silicon IOAVService DDC/CI 引擎
-    ├── HardwareControl.swift      # IOKit 防休眠、多屏亮度/遮罩调光、键盘背光、Finder 开关、屏幕清洁模式
+    ├── PanelDesignSystem.swift    # 统一面板设计系统（自适应玻璃卡片、极细滑块、仪表环、一/二级滑动导航）
+    ├── NativeDDC.swift            # 纯 Swift 原生 Apple Silicon IOAVService DDC/CI 引擎（亮度/音量/静音/输入源）
+    ├── DisplayEnhancements.swift  # 系统视觉开关（深色/夜览/原彩）、XDR 超亮 EDR 引擎、HiDPI 缩放与分辨率切换
+    ├── HardwareControl.swift      # IOKit 防休眠、多屏亮度/DDC/遮罩调光、键盘背光、Finder 开关、屏幕清洁模式
     ├── LogitechButtonDiverter.swift # 罗技 HID++ 2.0 侧键转发器（支持按住侧键 + 滚轮）
     ├── DockSwipeSimulator.swift   # 原生 DockSwipe 三指横滑手势模拟器（跟手切换桌面空间）
     ├── MouseFixEngine.swift       # CGEventTap 鼠标滚轮平滑/反转、按键映射、指针加速度引擎
@@ -66,10 +68,9 @@
     ├── SystemMonitor.swift        # 后台串行原生采集、内存压力事件源、电池深度信息与风扇/电源控制器
     ├── SystemStatusPopover.swift  # 菜单栏实时状态栏视图与监控/电源/风扇控制弹窗
     ├── UpdateManager.swift        # GitHub Releases 自动更新（多镜像源回退 + 全屏免打扰）
-    ├── CalendarPopover.swift      # 中国节假日数据缓存与毛玻璃交互月历弹窗（跟随系统强调色）
-    ├── MiniLaunchpad.swift        # 轻量原生毛玻璃微启动台（拼音/首字母搜索、置顶、键盘导航）
+    ├── CalendarPopover.swift      # 中国节假日/全量农历/天气预报毛玻璃交互月历弹窗（跟随系统主题色）
     ├── MolePopover.swift          # Mole CLI 图形化状态栏菜单（内嵌 dry-run 预览、历史记录、终端联动）
-    └── ControlCenterPopover.swift # 原生 SwiftUI 控制中心弹窗、状态栏滚轮调亮度与全局热键配置
+    └── ControlCenterPopover.swift # 原生 SwiftUI 控制中心弹窗、自绘矢量状态栏图标与滚轮调亮度
 ```
 
 ---

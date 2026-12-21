@@ -10,7 +10,42 @@ final class NativeDDC {
 
     enum VCPCode: UInt8 {
         case brightness = 0x10
+        case inputSource = 0x60
         case volume = 0x62
+        case audioMute = 0x8D
+    }
+
+    enum InputSource: UInt16, CaseIterable, Identifiable {
+        case dp1 = 0x0F
+        case dp2 = 0x10
+        case hdmi1 = 0x11
+        case hdmi2 = 0x12
+        case usbc = 0x1B
+        case usbcAlt = 0x19
+        case dvi = 0x03
+        case vga = 0x01
+
+        var id: UInt16 { rawValue }
+        var label: String {
+            switch self {
+            case .dp1: return "DP 1"
+            case .dp2: return "DP 2"
+            case .hdmi1: return "HDMI 1"
+            case .hdmi2: return "HDMI 2"
+            case .usbc: return "USB-C"
+            case .usbcAlt: return "USB-C (Alt)"
+            case .dvi: return "DVI"
+            case .vga: return "VGA"
+            }
+        }
+
+        static func label(for raw: UInt16) -> String {
+            let low = raw & 0xFF
+            if let known = InputSource(rawValue: low) {
+                return known.label
+            }
+            return String(format: "源 0x%02X", low)
+        }
     }
 
     struct VCPValue {
@@ -35,7 +70,7 @@ final class NativeDDC {
     private let queue = DispatchQueue(label: "com.local.mackit.native-ddc", qos: .userInitiated)
     private var serviceCache: [CGDirectDisplayID: CFTypeRef] = [:]
     private var maxValueCache: [CGDirectDisplayID: [UInt8: UInt16]] = [:]
-    private var generation: [CGDirectDisplayID: UInt64] = [:]
+    private var generation: [UInt64: UInt64] = [:]
 
     var isAvailable: Bool {
         #if arch(arm64)
@@ -97,10 +132,11 @@ final class NativeDDC {
             return
         }
         let clampedPct = max(0, min(100, percent))
+        let genKey = (UInt64(displayID) << 8) | UInt64(code.rawValue)
         queue.async { [weak self] in
             guard let self else { return }
-            let nextGen = (self.generation[displayID] ?? 0) &+ 1
-            self.generation[displayID] = nextGen
+            let nextGen = (self.generation[genKey] ?? 0) &+ 1
+            self.generation[genKey] = nextGen
 
             let maxVal: UInt16
             if let cached = self.maxValueCache[displayID]?[code.rawValue], cached > 0 {
@@ -115,13 +151,28 @@ final class NativeDDC {
             }
 
             // Discard if a newer write arrived while probing
-            guard self.generation[displayID] == nextGen else {
+            guard self.generation[genKey] == nextGen else {
                 completion?(false)
                 return
             }
 
             let target = UInt16((clampedPct / 100.0 * Double(maxVal)).rounded())
             let ok = self.writeVCPSync(displayID: displayID, code: code.rawValue, value: target)
+            completion?(ok)
+        }
+    }
+
+    func writeVCPRaw(displayID: CGDirectDisplayID, code: VCPCode, value: UInt16, completion: ((Bool) -> Void)? = nil) {
+        guard isAvailable else {
+            completion?(false)
+            return
+        }
+        let genKey = (UInt64(displayID) << 8) | UInt64(code.rawValue)
+        queue.async { [weak self] in
+            guard let self else { return }
+            let nextGen = (self.generation[genKey] ?? 0) &+ 1
+            self.generation[genKey] = nextGen
+            let ok = self.writeVCPSync(displayID: displayID, code: code.rawValue, value: value)
             completion?(ok)
         }
     }

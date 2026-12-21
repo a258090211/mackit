@@ -194,9 +194,11 @@ final class GlassPopoverPanel: NSPanel {
     /// Updates material & appearance live without ever reparenting views.
     private func updateBackdrop() {
         let settings = GlassMaterialSettings.shared
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
         appearance = settings.appearanceMode.nsAppearance
         visualEffectView.material = settings.effectiveVisualEffectMaterial
-        rimView?.isLiquidGlass = (settings.level >= 4)
+        rimView?.isLiquidGlass = (!reduceTransparency && settings.level >= 4)
+        rimView?.isSolid = (reduceTransparency || settings.level <= 0)
         rimView?.needsDisplay = true
         invalidateShadow()
     }
@@ -221,37 +223,70 @@ final class GlassPopoverPanel: NSPanel {
     func show(relativeTo button: NSStatusBarButton, size: NSSize) {
         anchorButton = button
         let targetFrame = anchoredFrame(for: button, size: size)
-        setFrame(targetFrame, display: true)
-        syncChildFrame(size: targetFrame.size)
-        invalidateShadow()
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
 
-        alphaValue = 0
-        NSApp.activate(ignoringOtherApps: true)
-        orderFrontRegardless()
-        makeKey()
-        invalidateShadow()
+        if reduceMotion {
+            setFrame(targetFrame, display: true)
+            syncChildFrame(size: targetFrame.size)
+            invalidateShadow()
+            alphaValue = 1
+            NSApp.activate(ignoringOtherApps: true)
+            orderFrontRegardless()
+            makeKey()
+            invalidateShadow()
+        } else {
+            var startFrame = targetFrame
+            startFrame.origin.y += 4
+            setFrame(startFrame, display: true)
+            syncChildFrame(size: targetFrame.size)
+            invalidateShadow()
 
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.12
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            animator().alphaValue = 1
+            alphaValue = 0
+            NSApp.activate(ignoringOtherApps: true)
+            orderFrontRegardless()
+            makeKey()
+            invalidateShadow()
+
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+                animator().alphaValue = 1
+                animator().setFrame(targetFrame, display: true)
+            }
         }
 
         installDismissMonitors()
     }
 
-    func updateSize(_ newSize: NSSize) {
+    func updateSize(_ newSize: NSSize, animated: Bool = false) {
         guard isVisible, let button = anchorButton else {
             setContentSize(newSize)
             syncChildFrame(size: newSize)
             return
         }
         let targetFrame = anchoredFrame(for: button, size: newSize)
-        if abs(frame.width - targetFrame.width) > 0.5 || abs(frame.height - targetFrame.height) > 0.5 || abs(frame.origin.x - targetFrame.origin.x) > 0.5 || abs(frame.origin.y - targetFrame.origin.y) > 0.5 {
+        let changed = abs(frame.width - targetFrame.width) > 0.5
+            || abs(frame.height - targetFrame.height) > 0.5
+            || abs(frame.origin.x - targetFrame.origin.x) > 0.5
+            || abs(frame.origin.y - targetFrame.origin.y) > 0.5
+        guard changed else { return }
+
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.allowsImplicitAnimation = true
+                self.animator().setFrame(targetFrame, display: true)
+            }, completionHandler: { [weak self] in
+                guard let self else { return }
+                self.syncChildFrame(size: targetFrame.size)
+                self.invalidateShadow()
+            })
+        } else {
             setFrame(targetFrame, display: true)
+            syncChildFrame(size: targetFrame.size)
             invalidateShadow()
         }
-        syncChildFrame(size: targetFrame.size)
     }
 
     func closePanel() {
@@ -337,11 +372,13 @@ final class GlassPopoverPanel: NSPanel {
 private final class GlassRimOverlayView: NSView {
     private let cornerRadius: CGFloat
     var isLiquidGlass: Bool = true
+    var isSolid: Bool = false
 
     init(frame: NSRect, cornerRadius: CGFloat) {
         self.cornerRadius = cornerRadius
         super.init(frame: frame)
         wantsLayer = true
+        layerContentsRedrawPolicy = .duringViewResize
         layer?.backgroundColor = NSColor.clear.cgColor
     }
 
@@ -378,40 +415,45 @@ private final class GlassRimOverlayView: NSView {
         }
 
         // 2. Diagonal Fresnel specular rim (bright catch-lights at top-left and bottom-right)
-        ctx.saveGState()
-        let insetRect = bounds.insetBy(dx: 0.75, dy: 0.75)
-        let rimPath = CGPath(roundedRect: insetRect, cornerWidth: cornerRadius - 0.75, cornerHeight: cornerRadius - 0.75, transform: nil)
-        ctx.addPath(rimPath)
-        ctx.setLineWidth(isLiquidGlass ? 1.25 : 1.0)
-        ctx.replacePathWithStrokedPath()
-        ctx.clip()
+        if !isSolid {
+            ctx.saveGState()
+            let insetRect = bounds.insetBy(dx: 0.75, dy: 0.75)
+            let rimPath = CGPath(roundedRect: insetRect, cornerWidth: cornerRadius - 0.75, cornerHeight: cornerRadius - 0.75, transform: nil)
+            ctx.addPath(rimPath)
+            ctx.setLineWidth(isLiquidGlass ? 1.25 : 1.0)
+            ctx.replacePathWithStrokedPath()
+            ctx.clip()
 
-        let peakAlpha: CGFloat = isDark ? (isLiquidGlass ? 0.44 : 0.24) : (isLiquidGlass ? 0.88 : 0.65)
-        let midAlpha: CGFloat = isDark ? 0.08 : 0.16
-        let tailAlpha: CGFloat = isDark ? (isLiquidGlass ? 0.26 : 0.14) : (isLiquidGlass ? 0.58 : 0.35)
-        let rimColors = [
-            NSColor.white.withAlphaComponent(peakAlpha).cgColor,
-            NSColor.white.withAlphaComponent(midAlpha).cgColor,
-            NSColor.white.withAlphaComponent(tailAlpha).cgColor
-        ] as CFArray
-        if let rimGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: rimColors, locations: [0.0, 0.5, 1.0]) {
-            ctx.drawLinearGradient(
-                rimGrad,
-                start: CGPoint(x: bounds.minX, y: bounds.maxY),
-                end: CGPoint(x: bounds.maxX, y: bounds.minY),
-                options: []
-            )
+            let peakAlpha: CGFloat = isDark ? (isLiquidGlass ? 0.44 : 0.24) : (isLiquidGlass ? 0.88 : 0.65)
+            let midAlpha: CGFloat = isDark ? 0.08 : 0.16
+            let tailAlpha: CGFloat = isDark ? (isLiquidGlass ? 0.26 : 0.14) : (isLiquidGlass ? 0.58 : 0.35)
+            let rimColors = [
+                NSColor.white.withAlphaComponent(peakAlpha).cgColor,
+                NSColor.white.withAlphaComponent(midAlpha).cgColor,
+                NSColor.white.withAlphaComponent(tailAlpha).cgColor
+            ] as CFArray
+            if let rimGrad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: rimColors, locations: [0.0, 0.5, 1.0]) {
+                ctx.drawLinearGradient(
+                    rimGrad,
+                    start: CGPoint(x: bounds.minX, y: bounds.maxY),
+                    end: CGPoint(x: bounds.maxX, y: bounds.minY),
+                    options: []
+                )
+            }
+            ctx.restoreGState()
         }
-        ctx.restoreGState()
 
         // 3. Razor-crisp outer hairline definition
         let outerPath = NSBezierPath(
-            roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25),
-            xRadius: cornerRadius,
-            yRadius: cornerRadius
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+            xRadius: cornerRadius - 0.5,
+            yRadius: cornerRadius - 0.5
         )
-        outerPath.lineWidth = 0.5
-        (isDark ? NSColor.black.withAlphaComponent(0.32) : NSColor.black.withAlphaComponent(0.11)).setStroke()
+        outerPath.lineWidth = isSolid ? 1.0 : 0.5
+        let outerStroke: NSColor = isSolid
+            ? (isDark ? NSColor.white.withAlphaComponent(0.14) : NSColor.black.withAlphaComponent(0.12))
+            : (isDark ? NSColor.black.withAlphaComponent(0.32) : NSColor.black.withAlphaComponent(0.11))
+        outerStroke.setStroke()
         outerPath.stroke()
     }
 }

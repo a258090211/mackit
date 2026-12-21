@@ -1,25 +1,65 @@
 import Cocoa
 import SwiftUI
 
-// MARK: - Mini Bar Sparkline
+// MARK: - Smooth Area Sparkline (Status Trio-inspired)
 
-private struct MiniBarChart: View {
+private struct MiniAreaChart: View {
     let values: [Double]
     let tint: Color
 
+    @ObservedObject private var glassSettings = GlassMaterialSettings.shared
+
     var body: some View {
-        HStack(alignment: .bottom, spacing: 2) {
+        GeometryReader { geo in
             let count = SystemMetricsCollector.historyCapacity
             let padded = Array(repeating: 0.0, count: max(0, count - values.count)) + values
-            ForEach(0..<padded.count, id: \.self) { idx in
-                let v = max(0.08, min(1.0, padded[idx]))
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(tint.opacity(idx == padded.count - 1 ? 0.95 : 0.45))
-                    .frame(maxWidth: .infinity)
-                    .frame(height: max(2, 18 * v))
+            let w = max(1, geo.size.width)
+            let h = max(1, geo.size.height)
+            let stepX = padded.count > 1 ? w / CGFloat(padded.count - 1) : w
+            let isSolid = PanelCardSurfaceMode.current(level: glassSettings.level) == .solid
+
+            let points: [CGPoint] = padded.enumerated().map { idx, raw in
+                let clamped = max(0.04, min(1.0, raw))
+                let x = CGFloat(idx) * stepX
+                let y = h - CGFloat(clamped) * (h - 2) - 1
+                return CGPoint(x: x, y: y)
+            }
+
+            ZStack {
+                // Under-curve gradient fill
+                Path { path in
+                    guard let first = points.first, let last = points.last else { return }
+                    path.move(to: CGPoint(x: first.x, y: h))
+                    path.addLine(to: first)
+                    for pt in points.dropFirst() {
+                        path.addLine(to: pt)
+                    }
+                    path.addLine(to: CGPoint(x: last.x, y: h))
+                    path.closeSubpath()
+                }
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            tint.opacity(isSolid ? 0.34 : 0.45),
+                            tint.opacity(isSolid ? 0.04 : 0.06)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+
+                // Crisp metric stroke
+                Path { path in
+                    guard let first = points.first else { return }
+                    path.move(to: first)
+                    for pt in points.dropFirst() {
+                        path.addLine(to: pt)
+                    }
+                }
+                .stroke(tint.opacity(0.92), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
             }
         }
-        .frame(height: 18, alignment: .bottom)
+        .frame(height: 22)
     }
 }
 
@@ -29,316 +69,106 @@ struct SystemStatusPopoverView: View {
     @ObservedObject var store = SystemMonitorStore.shared
     @ObservedObject var fan = FanController.shared
     var onSizeMayChange: () -> Void = {}
+    var onMeasuredHeight: (CGFloat) -> Void = { _ in }
 
     @State private var sliderRPM: Double = 3500
     @State private var isDraggingRPM: Bool = false
     @State private var showDisplaySettings: Bool = false
+    @State private var showTrends: Bool = false
 
     private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
 
     var body: some View {
         let snap = store.snapshot
 
-        VStack(spacing: 10) {
-            // Header
-            HStack {
-                Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.accentColor)
-                Text("系统监控")
-                    .font(.system(size: 13, weight: .semibold))
-                Spacer()
+        VStack(spacing: PanelMetrics.sectionSpacing) {
+            // 1. Top Open-Bottom Horseshoe Ring Strip (Status Trio HardwareRingStrip)
+            hardwareRingStrip(snap: snap)
 
-                Button {
-                    showDisplaySettings.toggle()
-                    DispatchQueue.main.async { onSizeMayChange() }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "menubar.rectangle")
-                            .font(.system(size: 10.5))
-                        Text("状态栏")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(showDisplaySettings ? Color.accentColor.opacity(0.2) : Color.primary.opacity(0.07))
-                    .foregroundColor(showDisplaySettings ? .accentColor : .primary)
-                    .cornerRadius(5)
+            // 2. Monochrome Compact Summary Info Bar (Status Trio CompactSummaryInfoBar)
+            compactSummaryInfoBar(snap: snap)
+
+            // Optional Live Area Trend Cards (CPU / RAM)
+            if showTrends {
+                HStack(spacing: 6) {
+                    trendCard(
+                        title: "CPU 趋势",
+                        value: "\(snap.cpuPercent)%",
+                        tint: loadColor(percent: snap.cpuPercent, warn: 75, high: 90, normal: PanelPalette.sageGreen),
+                        history: snap.cpuHistory
+                    )
+
+                    let memTint: Color = store.memoryPressure == .critical
+                        ? PanelPalette.softRed
+                        : PanelPalette.warmAmber
+                    trendCard(
+                        title: "内存趋势",
+                        value: String(format: "%.1fG", snap.memoryUsedGB),
+                        tint: memTint,
+                        history: snap.memoryHistory
+                    )
                 }
-                .buttonStyle(.plain)
+            }
+
+            // 3. Battery & 3-Card Power Flow Section (exact Status Trio layout)
+            if let batPct = snap.batteryPercent {
+                PanelSectionDivider()
+                batteryPowerSection(snap: snap, batPct: batPct)
+            }
+
+            // 4. Fan Control Section (borderless section separated by hairline)
+            if let rpm = snap.fanRPM {
+                PanelSectionDivider()
+                fanControlSection(snap: snap, rpm: rpm)
             }
 
             // Optional Menu Bar Display Settings Drawer
             if showDisplaySettings {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("菜单栏显示项与顺序（从左到右）")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        if store.config.metricOrder != MenuBarMetricKind.allCases {
-                            Button("重置顺序") {
-                                store.config.resetMetricOrder()
-                            }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(.accentColor)
-                        }
-                    }
-
-                    VStack(spacing: 4) {
-                        ForEach(Array(store.config.metricOrder.enumerated()), id: \.element.id) { idx, kind in
-                            let enabled = store.config.isEnabled(kind)
-                            HStack(spacing: 6) {
-                                Button {
-                                    store.config.setEnabled(!enabled, for: kind)
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: 11))
-                                            .foregroundColor(enabled ? .accentColor : .secondary)
-                                        Text(kind.label)
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundColor(enabled ? .primary : .secondary)
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                HStack(spacing: 2) {
-                                    Button {
-                                        store.config.moveMetric(kind, by: -1)
-                                    } label: {
-                                        Image(systemName: "chevron.up")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .frame(width: 20, height: 18)
-                                            .background(Color.primary.opacity(idx == 0 ? 0.02 : 0.06))
-                                            .foregroundColor(idx == 0 ? .secondary.opacity(0.35) : .secondary)
-                                            .cornerRadius(4)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(idx == 0)
-
-                                    Button {
-                                        store.config.moveMetric(kind, by: 1)
-                                    } label: {
-                                        Image(systemName: "chevron.down")
-                                            .font(.system(size: 9.5, weight: .semibold))
-                                            .frame(width: 20, height: 18)
-                                            .background(Color.primary.opacity(idx == store.config.metricOrder.count - 1 ? 0.02 : 0.06))
-                                            .foregroundColor(idx == store.config.metricOrder.count - 1 ? .secondary.opacity(0.35) : .secondary)
-                                            .cornerRadius(4)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(idx == store.config.metricOrder.count - 1)
-                                }
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2.5)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(enabled ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03)))
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        Picker("", selection: $store.config.stackedMenuBar) {
-                            Text("双行紧凑").tag(true)
-                            Text("单行").tag(false)
-                        }
-                        .pickerStyle(.segmented)
-                        .controlSize(.small)
-                        .labelsHidden()
-
-                        Picker("", selection: $store.config.refreshInterval) {
-                            Text("1s").tag(1.0)
-                            Text("2s").tag(2.0)
-                            Text("3s").tag(3.0)
-                            Text("5s").tag(5.0)
-                        }
-                        .pickerStyle(.menu)
-                        .controlSize(.small)
-                        .frame(width: 56)
-                    }
-                }
-                .padding(9)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
+                PanelSectionDivider()
+                displaySettingsDrawer
             }
 
-            // Metrics Grid
-            LazyVGrid(columns: columns, spacing: 8) {
-                metricCard(
-                    icon: "cpu",
-                    title: "CPU",
-                    value: "\(snap.cpuPercent)%",
-                    subtitle: snap.cpuPercent >= 80 ? "高负载" : "正常",
-                    tint: loadColor(percent: snap.cpuPercent, warn: 70, high: 88, normal: .blue),
-                    history: snap.cpuHistory
-                )
-
-                let memSub = String(format: "%.1f / %.0f GB", snap.memoryUsedGB, snap.memoryTotalGB)
-                    + (store.memoryPressure.label.map { " · \($0)" } ?? "")
-                let memTint: Color = store.memoryPressure == .critical
-                    ? .red
-                    : (store.memoryPressure == .warning ? .orange : loadColor(percent: snap.memoryPercent, warn: 75, high: 88, normal: .purple))
-                metricCard(
-                    icon: "memorychip",
-                    title: "内存",
-                    value: "\(snap.memoryPercent)%",
-                    subtitle: memSub,
-                    tint: memTint,
-                    history: snap.memoryHistory
-                )
-
-                if let temp = snap.temperatureCelsius {
-                    let tempInt = Int(temp.rounded())
-                    metricCard(
-                        icon: "thermometer.medium",
-                        title: "芯片温度",
-                        value: "\(tempInt)°C",
-                        subtitle: tempInt >= 85 ? "偏高" : (tempInt >= 70 ? "温热" : "凉爽"),
-                        tint: loadColor(percent: tempInt, warn: 72, high: 85, normal: .teal),
-                        history: snap.tempHistory
-                    )
-                }
-
-                if let gpu = snap.gpuPercent {
-                    metricCard(
-                        icon: "gpu",
-                        title: "GPU",
-                        value: "\(gpu)%",
-                        subtitle: gpu >= 75 ? "高占用" : "空闲/正常",
-                        tint: loadColor(percent: gpu, warn: 70, high: 88, normal: .indigo),
-                        history: snap.gpuHistory
-                    )
-                }
-
-                metricCard(
-                    icon: "internaldrive",
-                    title: "磁盘",
-                    value: "\(snap.diskUsedPercent)%",
-                    subtitle: String(format: "剩余 %.0f GB", snap.diskFreeGB),
-                    tint: loadColor(percent: snap.diskUsedPercent, warn: 80, high: 92, normal: .mint),
-                    history: snap.diskHistory
-                )
-
-                metricCard(
-                    icon: "network",
-                    title: "网络",
-                    value: "↓\(MetricFormatters.formatRate(snap.netDownBytesPerSec))",
-                    subtitle: "↑ \(MetricFormatters.formatRate(snap.netUpBytesPerSec))/s",
-                    tint: .cyan,
-                    history: snap.netHistory
-                )
-
-                if let batPct = snap.batteryPercent {
-                    let batIcon = snap.batteryExternalConnected
-                        ? "battery.100.bolt"
-                        : (batPct <= 20 ? "battery.25" : (batPct <= 60 ? "battery.50" : "battery.100"))
-                    let batTint: Color = snap.batteryIsCharging
-                        ? .green
-                        : (batPct <= 10 ? .red : (batPct <= 20 ? .orange : .green))
-                    let batSubtitle: String = {
-                        if snap.batteryIsCharging {
-                            let chg = MetricFormatters.formatWatts(snap.batteryPowerWatts, signed: true)
-                            if snap.systemPowerInWatts > 0.5 {
-                                return "充 \(chg) · 供 \(MetricFormatters.formatWatts(snap.systemPowerInWatts))"
-                            }
-                            return snap.adapterMaxWatts > 0 ? "充电 \(chg) / \(snap.adapterMaxWatts)W" : "充电 \(chg)"
-                        } else if snap.batteryExternalConnected {
-                            let inW = snap.systemPowerInWatts > 0.5 ? MetricFormatters.formatWatts(snap.systemPowerInWatts) : "0W"
-                            let cap = snap.adapterMaxWatts > 0 ? " / \(snap.adapterMaxWatts)W" : ""
-                            return (snap.batteryFullyCharged ? "已满 · " : "电源 · ") + "供 \(inW)\(cap)"
-                        } else {
-                            return "放电 \(MetricFormatters.formatWatts(snap.batteryPowerWatts, signed: true))"
-                        }
-                    }()
-                    metricCard(
-                        icon: batIcon,
-                        title: "电池",
-                        value: "\(batPct)%",
-                        subtitle: batSubtitle,
-                        tint: batTint,
-                        history: snap.batteryHistory
-                    )
-                }
-            }
-
-            // Battery depth & Power Mode bar (when battery present)
-            if snap.batteryPercent != nil {
-                VStack(spacing: 6) {
-                    HStack(spacing: 8) {
-                        if snap.batteryHealthPercent > 0 {
-                            Label("健康 \(snap.batteryHealthPercent)%", systemImage: "heart.fill")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.secondary)
-                        }
-                        if snap.batteryCycleCount > 0 {
-                            Text("循环 \(snap.batteryCycleCount) 次")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.secondary)
-                        }
-                        Spacer()
-                        if snap.systemLoadWatts > 0.5 {
-                            Text("整机 \(MetricFormatters.formatWatts(snap.systemLoadWatts))")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundColor(.secondary)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Text("电源模式")
+            // Minimal Monochrome Footer Bar
+            PanelSectionDivider()
+            HStack(spacing: 8) {
+                Button {
+                    showDisplaySettings.toggle()
+                    DispatchQueue.main.async { onSizeMayChange() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "menubar.rectangle")
                             .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                        Spacer()
-                        ForEach(FanController.PowerMode.allCases) { mode in
-                            let isActive = (mode == .low && store.isLowPowerMode)
-                            Button(mode.label) {
-                                fan.setPowerMode(mode) { _, _ in
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                        store.sampleNow(allMetrics: true)
-                                    }
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(fan.isBusy)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
-                            .background(
-                                RoundedRectangle(cornerRadius: 5)
-                                    .fill(isActive ? Color.orange.opacity(0.22) : Color.primary.opacity(0.06))
-                            )
-                            .foregroundColor(isActive ? .orange : .primary)
-                        }
+                        Text("状态栏设置")
+                            .font(.system(size: 11, weight: .medium))
                     }
+                    .foregroundColor(showDisplaySettings ? .primary : .secondary)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
-            }
+                .buttonStyle(.panelHover(cornerRadius: 6, washInset: 4))
 
-            // Fan Control Section (shown if hardware has fans)
-            if let rpm = snap.fanRPM {
-                fanControlCard(snap: snap, rpm: rpm)
-            } else {
-                HStack(spacing: 6) {
-                    Image(systemName: "fan.slash")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                    Text("当前设备未检测到物理风扇（无风扇机型）")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
-                    Spacer()
+                Spacer()
+
+                Button {
+                    showTrends.toggle()
+                    DispatchQueue.main.async { onSizeMayChange() }
+                } label: {
+                    HStack(spacing: 3.5) {
+                        Image(systemName: "chart.xyaxis.line")
+                            .font(.system(size: 10.5))
+                        Text("趋势图")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundColor(showTrends ? .primary : .secondary)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 7)
-                .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.04)))
+                .buttonStyle(.panelHover(cornerRadius: 6, washInset: 4))
             }
+            .padding(.horizontal, 2)
         }
-        .padding(14)
-        .frame(width: 316)
+        .padding(PanelMetrics.panelPadding)
+        .frame(width: 324)
         .fixedSize(horizontal: false, vertical: true)
+        .onPanelHeightChange { height in
+            onMeasuredHeight(height)
+        }
         .onAppear {
             fan.refreshAuthStatus()
             let initialTarget = snap.fanTargetRPM > 0 ? Double(snap.fanTargetRPM) : Double(snap.fanRPM ?? 3000)
@@ -356,74 +186,464 @@ struct SystemStatusPopoverView: View {
 
     // MARK: - Subviews
 
-    private func fanControlCard(snap: SystemMetricsCollector.Snapshot, rpm: Int) -> some View {
+    private var displaySettingsDrawer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("菜单栏显示项与顺序（从左到右）")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                Spacer()
+                if store.config.metricOrder != MenuBarMetricKind.allCases {
+                    Button("重置顺序") {
+                        store.config.resetMetricOrder()
+                    }
+                    .buttonStyle(.panelHover(cornerRadius: 5, washInset: 2))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.primary)
+                }
+            }
+
+            VStack(spacing: 3) {
+                ForEach(Array(store.config.metricOrder.enumerated()), id: \.element.id) { idx, kind in
+                    let enabled = store.config.isEnabled(kind)
+                    HStack(spacing: 6) {
+                        Button {
+                            store.config.setEnabled(!enabled, for: kind)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: enabled ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(enabled ? .primary : .secondary.opacity(0.6))
+                                Text(kind.label)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(enabled ? .primary : .secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.panelHover(cornerRadius: 5, washInset: 2))
+
+                        HStack(spacing: 2) {
+                            Button {
+                                store.config.moveMetric(kind, by: -1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .frame(width: 20, height: 18)
+                                    .foregroundColor(idx == 0 ? .secondary.opacity(0.3) : .secondary)
+                            }
+                            .buttonStyle(.panelHover(cornerRadius: 4, washInset: 0))
+                            .disabled(idx == 0)
+
+                            Button {
+                                store.config.moveMetric(kind, by: 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .frame(width: 20, height: 18)
+                                    .foregroundColor(idx == store.config.metricOrder.count - 1 ? .secondary.opacity(0.3) : .secondary)
+                            }
+                            .buttonStyle(.panelHover(cornerRadius: 4, washInset: 0))
+                            .disabled(idx == store.config.metricOrder.count - 1)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(enabled ? Color.primary.opacity(0.06) : Color.clear)
+                    )
+                }
+            }
+
+            HStack(spacing: 8) {
+                Picker("", selection: $store.config.stackedMenuBar) {
+                    Text("双行紧凑").tag(true)
+                    Text("单行").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .labelsHidden()
+
+                Picker("", selection: $store.config.refreshInterval) {
+                    Text("1s").tag(1.0)
+                    Text("2s").tag(2.0)
+                    Text("3s").tag(3.0)
+                    Text("5s").tag(5.0)
+                }
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .frame(width: 56)
+            }
+        }
+        .padding(9)
+        .panelCardSurface(cornerRadius: PanelMetrics.cardCorner)
+    }
+
+    private func hardwareRingStrip(snap: SystemMetricsCollector.Snapshot) -> some View {
+        let cpuTint = loadColor(percent: snap.cpuPercent, warn: 78, high: 92, normal: PanelPalette.sageGreen)
+        let memTint: Color = store.memoryPressure == .critical
+            ? PanelPalette.softRed
+            : PanelPalette.warmAmber
+        let diskTint = loadColor(percent: snap.diskUsedPercent, warn: 85, high: 95, normal: PanelPalette.neutralSilver)
+
+        let cpuCenter: String = {
+            if let temp = snap.temperatureCelsius {
+                return "\(Int(temp.rounded()))°"
+            }
+            return "\(snap.cpuPercent)%"
+        }()
+
+        let ramCenter: String = {
+            if let label = store.memoryPressure.label {
+                return label
+            }
+            return "正常"
+        }()
+
+        return HStack(spacing: 6) {
+            HardwareMetricRingView(
+                label: "CPU",
+                topText: "\(snap.cpuPercent)%",
+                centerText: cpuCenter,
+                progress: Double(snap.cpuPercent) / 100.0,
+                tint: cpuTint
+            )
+
+            if let gpu = snap.gpuPercent {
+                HardwareMetricRingView(
+                    label: "GPU",
+                    topText: "\(gpu)%",
+                    centerText: "\(gpu)%",
+                    progress: Double(gpu) / 100.0,
+                    tint: loadColor(percent: gpu, warn: 78, high: 92, normal: PanelPalette.steelBlue)
+                )
+            }
+
+            HardwareMetricRingView(
+                label: "RAM",
+                topText: "\(snap.memoryPercent)%",
+                centerText: ramCenter,
+                progress: Double(snap.memoryPercent) / 100.0,
+                tint: memTint
+            )
+
+            HardwareMetricRingView(
+                label: "SSD",
+                topText: "\(snap.diskUsedPercent)%",
+                centerText: "\(Int(snap.diskFreeGB.rounded()))GB",
+                progress: Double(snap.diskUsedPercent) / 100.0,
+                tint: diskTint
+            )
+        }
+    }
+
+    private func compactSummaryInfoBar(snap: SystemMetricsCollector.Snapshot) -> some View {
+        HStack(spacing: 0) {
+            summaryCell(
+                icon: "arrow.down",
+                value: MetricFormatters.formatRate(snap.netDownBytesPerSec)
+            )
+
+            summaryDivider
+
+            summaryCell(
+                icon: "arrow.up",
+                value: MetricFormatters.formatRate(snap.netUpBytesPerSec)
+            )
+
+            if let rpm = snap.fanRPM {
+                summaryDivider
+                summaryCell(
+                    icon: "fanblades",
+                    value: "\(rpm) RPM"
+                )
+            } else if let temp = snap.temperatureCelsius {
+                summaryDivider
+                summaryCell(
+                    icon: "thermometer.medium",
+                    value: "\(Int(temp.rounded()))°C"
+                )
+            }
+
+            if snap.systemLoadWatts > 0.5 {
+                summaryDivider
+                summaryCell(
+                    icon: "bolt",
+                    value: MetricFormatters.formatWatts(snap.systemLoadWatts)
+                )
+            }
+        }
+        .frame(height: 28)
+        .panelCardSurface(cornerRadius: 9)
+    }
+
+    private var summaryDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.09))
+            .frame(width: 1, height: 13)
+    }
+
+    private func summaryCell(icon: String, value: String) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundColor(.secondary)
+            Text(value)
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(.primary.opacity(0.88))
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 3)
+    }
+
+    private func trendCard(
+        title: String,
+        value: String,
+        tint: Color,
+        history: [Double]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                Spacer()
+                Text(value)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.primary.opacity(0.9))
+            }
+
+            MiniAreaChart(values: history, tint: tint)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .panelCardSurface(cornerRadius: 10)
+    }
+
+    private func batteryPowerSection(snap: SystemMetricsCollector.Snapshot, batPct: Int) -> some View {
+        let batIcon = snap.batteryExternalConnected
+            ? "battery.100.bolt"
+            : (batPct <= 20 ? "battery.25" : (batPct <= 60 ? "battery.50" : "battery.100"))
+        let batColor: Color = snap.batteryIsCharging
+            ? PanelPalette.sageGreen
+            : (batPct <= 10 ? PanelPalette.softRed : (batPct <= 20 ? PanelPalette.warmAmber : PanelPalette.sageGreen))
+
+        let statusText: String = {
+            if snap.batteryIsCharging { return "正在充电" }
+            if snap.batteryExternalConnected { return snap.batteryFullyCharged ? "已充满 · 已连接电源" : "已连接电源" }
+            return "使用电池"
+        }()
+
+        let chargerValue = snap.batteryExternalConnected
+            ? MetricFormatters.formatWatts(snap.systemPowerInWatts)
+            : "0.0 W"
+        let chargerSub = snap.adapterMaxWatts > 0 ? "电源 \(snap.adapterMaxWatts)W" : "充电器输入"
+
+        let batteryWattsValue: String = {
+            if snap.batteryIsCharging {
+                return MetricFormatters.formatWatts(snap.batteryPowerWatts, signed: true)
+            } else if snap.batteryExternalConnected {
+                return "0.0 W"
+            } else {
+                return MetricFormatters.formatWatts(snap.batteryPowerWatts, signed: true)
+            }
+        }()
+        let batteryWattsSub = snap.batteryIsCharging ? "正在充电" : (snap.batteryExternalConnected ? "未在充电" : "电池放电")
+
+        let systemWattsValue = snap.systemLoadWatts > 0.1
+            ? MetricFormatters.formatWatts(snap.systemLoadWatts)
+            : "-- W"
+
+        return VStack(spacing: 8) {
+            // Header Row (clean, no outer box)
+            HStack(spacing: 7) {
+                Image(systemName: batIcon)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(batColor)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("电池 · \(batPct)%")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                    Text(statusText)
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                }
+
+                Spacer()
+
+                if snap.batteryHealthPercent > 0 {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text("健康 \(snap.batteryHealthPercent)%")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.secondary)
+                        if snap.batteryCycleCount > 0 {
+                            Text("循环 \(snap.batteryCycleCount) 次")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.secondary.opacity(0.8))
+                        }
+                    }
+                }
+            }
+
+            // 3 Compact Power Flow Cards (Status Trio style)
+            HStack(spacing: 6) {
+                powerFlowCard(
+                    icon: "powerplug.fill",
+                    value: chargerValue,
+                    subtitle: chargerSub,
+                    tint: .clear,
+                    isActive: false
+                )
+
+                powerFlowCard(
+                    icon: "battery.100",
+                    value: batteryWattsValue,
+                    subtitle: batteryWattsSub,
+                    tint: PanelPalette.sageGreen,
+                    isActive: snap.batteryIsCharging
+                )
+
+                powerFlowCard(
+                    icon: "laptopcomputer",
+                    value: systemWattsValue,
+                    subtitle: "整机功耗",
+                    tint: Color.accentColor,
+                    isActive: snap.systemLoadWatts > 0.5
+                )
+            }
+
+            // Power Mode Row (minimal monochrome pills)
+            HStack(spacing: 5) {
+                Text("电源模式")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                Spacer()
+                ForEach(FanController.PowerMode.allCases) { mode in
+                    let isActive = (mode == .low && store.isLowPowerMode)
+                    PanelPillButton(
+                        title: mode.label,
+                        isActive: isActive,
+                        tint: isActive ? Color.accentColor : nil,
+                        fontSize: 10,
+                        horizontalPadding: 7,
+                        verticalPadding: 2.5
+                    ) {
+                        fan.setPowerMode(mode) { _, _ in
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                store.sampleNow(allMetrics: true)
+                            }
+                        }
+                    }
+                    .disabled(fan.isBusy)
+                }
+            }
+        }
+    }
+
+    private func powerFlowCard(
+        icon: String,
+        value: String,
+        subtitle: String,
+        tint: Color,
+        isActive: Bool
+    ) -> some View {
+        VStack(spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(isActive ? .primary : .secondary)
+                Text(value)
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            Text(subtitle)
+                .font(.system(size: 9))
+                .foregroundColor(isActive ? .primary.opacity(0.75) : .secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 7)
+        .padding(.horizontal, 4)
+        .panelCardSurface(
+            tint: tint,
+            isActive: isActive,
+            cornerRadius: 9
+        )
+    }
+
+    private func fanControlSection(snap: SystemMetricsCollector.Snapshot, rpm: Int) -> some View {
         let activePreset = FanControlPreset.matching(
             isManual: snap.fanIsManual,
             targetRPM: snap.fanTargetRPM,
             maxRPM: snap.fanMaxRPM
         )
 
-        return VStack(alignment: .leading, spacing: 8) {
+        return VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                Image(systemName: "fanblades.fill")
-                    .font(.system(size: 12))
-                    .foregroundColor(snap.fanIsManual ? .orange : .blue)
-                Text("风扇控制")
+                Image(systemName: "fanblades")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                Text("风扇")
                     .font(.system(size: 11.5, weight: .semibold))
 
                 Text(snap.fanIsManual ? "手动" : "自动")
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 9.5, weight: .medium))
                     .padding(.horizontal, 5)
-                    .padding(.vertical, 1.5)
-                    .background((snap.fanIsManual ? Color.orange : Color.green).opacity(0.18))
-                    .foregroundColor(snap.fanIsManual ? .orange : .green)
-                    .cornerRadius(4)
+                    .padding(.vertical, 1)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(Color.primary.opacity(0.08))
+                    )
+                    .foregroundColor(.secondary)
 
                 Spacer()
 
                 Text("\(rpm) RPM")
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                     .monospacedDigit()
+                    .foregroundColor(.primary.opacity(0.9))
             }
 
             // 5 Presets
             HStack(spacing: 5) {
                 ForEach(FanControlPreset.allCases) { preset in
                     let isSelected = (preset == activePreset)
-                    Button {
+                    PanelPillButton(
+                        title: preset.shortLabel,
+                        isActive: isSelected,
+                        tint: isSelected && preset != .auto ? Color.accentColor : nil,
+                        fontSize: 10,
+                        horizontalPadding: 4,
+                        verticalPadding: 4,
+                        expandWidth: true
+                    ) {
                         applyPreset(preset)
-                    } label: {
-                        Text(preset.shortLabel)
-                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4.5)
-                            .background(
-                                isSelected
-                                    ? (preset == .auto ? Color.accentColor.opacity(0.22) : Color.orange.opacity(0.24))
-                                    : Color.primary.opacity(0.06)
-                            )
-                            .foregroundColor(
-                                isSelected
-                                    ? (preset == .auto ? .accentColor : .orange)
-                                    : .primary
-                            )
-                            .cornerRadius(6)
                     }
-                    .buttonStyle(.plain)
                     .disabled(fan.isBusy)
                 }
             }
 
-            // Custom RPM Slider
+            // Custom RPM Pure-White Slim Slider
             HStack(spacing: 8) {
-                Text("自定义")
+                Image(systemName: "dial.low")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
 
-                Slider(
+                PanelCapsuleSlider(
                     value: $sliderRPM,
-                    in: snap.fanMinRPM...max(snap.fanMinRPM + 500, snap.fanMaxRPM),
-                    step: 100
+                    range: snap.fanMinRPM...max(snap.fanMinRPM + 500, snap.fanMaxRPM),
+                    step: 100,
+                    variant: .slim,
+                    isDisabled: fan.isBusy
                 ) { editing in
                     isDraggingRPM = editing
                     if !editing {
@@ -435,63 +655,53 @@ struct SystemStatusPopoverView: View {
                         }
                     }
                 }
-                .controlSize(.mini)
-                .disabled(fan.isBusy)
 
                 Text("\(Int(sliderRPM.rounded()))")
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
                     .monospacedDigit()
                     .foregroundColor(.secondary)
                     .frame(width: 38, alignment: .trailing)
             }
 
-            // Auth status / Error row
-            HStack(spacing: 6) {
-                if fan.isBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                    Text("正在写入 SMC…")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                } else if let err = fan.lastError {
-                    Text(err)
-                        .font(.system(size: 10))
-                        .foregroundColor(.orange)
-                        .lineLimit(1)
-                } else if fan.isAuthorized {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 10))
-                        .foregroundColor(.green)
-                    Text("已免密授权")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                } else {
-                    Text("首次调速需一次性管理员授权")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                }
-
-                Spacer()
-
-                if !fan.isAuthorized {
-                    Button("授权免密") {
-                        fan.installPasswordlessHelper { _, _ in
-                            store.sampleNow(allMetrics: true)
-                        }
+            // Auth status / Error row (only show if busy, error, or needs auth)
+            if fan.isBusy || fan.lastError != nil || !fan.isAuthorized {
+                HStack(spacing: 6) {
+                    if fan.isBusy {
+                        ProgressView().controlSize(.mini)
+                        Text("正在写入 SMC…")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
+                    } else if let err = fan.lastError {
+                        Text(err)
+                            .font(.system(size: 10))
+                            .foregroundColor(PanelPalette.warmAmber)
+                            .lineLimit(1)
+                    } else {
+                        Text("首次调速需一次性管理员授权")
+                            .font(.system(size: 10))
+                            .foregroundColor(.secondary)
                     }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(Color.accentColor.opacity(0.18))
-                    .foregroundColor(.accentColor)
-                    .cornerRadius(5)
-                    .disabled(fan.isBusy)
+
+                    Spacer()
+
+                    if !fan.isAuthorized {
+                        PanelPillButton(
+                            title: "授权免密",
+                            isActive: true,
+                            tint: Color.accentColor,
+                            fontSize: 10,
+                            horizontalPadding: 7,
+                            verticalPadding: 2.5
+                        ) {
+                            fan.installPasswordlessHelper { _, _ in
+                                store.sampleNow(allMetrics: true)
+                            }
+                        }
+                        .disabled(fan.isBusy)
+                    }
                 }
             }
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
     }
 
     private func applyPreset(_ preset: FanControlPreset) {
@@ -502,57 +712,9 @@ struct SystemStatusPopoverView: View {
         }
     }
 
-    private func metricCard(
-        icon: String,
-        title: String,
-        value: String,
-        subtitle: String,
-        tint: Color,
-        history: [Double]
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 4) {
-                Image(systemName: icon)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(tint)
-                Text(title)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text(value)
-                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-            }
-
-            MiniBarChart(values: history, tint: tint)
-
-            Text(subtitle)
-                .font(.system(size: 9.5))
-                .foregroundColor(.secondary)
-                .lineLimit(1)
-        }
-        .padding(9)
-        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.05)))
-    }
-
-    private func togglePill(_ title: String, isOn: Binding<Bool>) -> some View {
-        Button {
-            isOn.wrappedValue.toggle()
-        } label: {
-            Text(title)
-                .font(.system(size: 10.5, weight: isOn.wrappedValue ? .semibold : .regular))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 3.5)
-                .background(isOn.wrappedValue ? Color.accentColor.opacity(0.22) : Color.primary.opacity(0.06))
-                .foregroundColor(isOn.wrappedValue ? .accentColor : .secondary)
-                .cornerRadius(5)
-        }
-        .buttonStyle(.plain)
-    }
-
     private func loadColor(percent: Int, warn: Int, high: Int, normal: Color) -> Color {
-        if percent >= high { return .red }
-        if percent >= warn { return .orange }
+        if percent >= high { return PanelPalette.softRed }
+        if percent >= warn { return PanelPalette.warmAmber }
         return normal
     }
 }
@@ -563,6 +725,7 @@ final class SystemStatusMenuController: NSObject {
     private let statusItem: NSStatusItem
     private let panel: GlassPopoverPanel
     private let hosting: NSHostingController<SystemStatusPopoverView>
+    private var measuredHeight: CGFloat = 0
     var onWillOpen: (() -> Void)?
 
     override init() {
@@ -570,16 +733,24 @@ final class SystemStatusMenuController: NSObject {
         statusItem.autosaveName = "com.local.mackit.sysmonitor"
 
         hosting = NSHostingController(rootView: SystemStatusPopoverView())
-        hosting.sizingOptions = [.preferredContentSize]
+        hosting.sizingOptions = []
         panel = GlassPopoverPanel(contentViewController: hosting)
 
         super.init()
         panel.onClose = {
             SystemMonitorStore.shared.isPopoverOpen = false
         }
-        hosting.rootView = SystemStatusPopoverView { [weak self] in
-            self?.updatePopoverSize()
-        }
+        hosting.rootView = SystemStatusPopoverView(
+            onSizeMayChange: { [weak self] in self?.updatePopoverSize() },
+            onMeasuredHeight: { [weak self] height in
+                guard let self else { return }
+                let clamped = max(220, ceil(height))
+                if abs(clamped - self.measuredHeight) > 0.5 {
+                    self.measuredHeight = clamped
+                    self.panel.updateSize(NSSize(width: 324, height: clamped), animated: self.panel.isShown)
+                }
+            }
+        )
         updatePopoverSize()
 
         if let btn = statusItem.button {
@@ -1039,13 +1210,19 @@ final class SystemStatusMenuController: NSObject {
     }
 
     private func fittedSize() -> NSSize {
+        if measuredHeight > 1 {
+            return NSSize(width: 324, height: measuredHeight)
+        }
         hosting.view.layoutSubtreeIfNeeded()
-        let fitted = hosting.sizeThatFits(in: NSSize(width: 316, height: 900))
-        return NSSize(width: 316, height: max(280, ceil(fitted.height)))
+        let fitted = hosting.sizeThatFits(in: NSSize(width: 324, height: 900))
+        return NSSize(width: 324, height: max(220, ceil(fitted.height)))
     }
 
     private func updatePopoverSize() {
-        panel.updateSize(fittedSize())
+        hosting.view.layoutSubtreeIfNeeded()
+        let fitted = hosting.sizeThatFits(in: NSSize(width: 324, height: 900))
+        let h = max(measuredHeight, max(220, ceil(fitted.height)))
+        panel.updateSize(NSSize(width: 324, height: h))
     }
 
     private func openPopover() {

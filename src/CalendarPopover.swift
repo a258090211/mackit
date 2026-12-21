@@ -621,6 +621,14 @@ private struct CalendarPopoverView: View {
         let lunar = ChineseCalendarHelper.lunarInfo(for: cell.date)
         let eventDots = data.monthEventDots[cell.iso] ?? []
 
+        let lunarText = !lunar.label.isEmpty ? lunar.label : lunar.shortLunar
+        let lunarColor: Color = {
+            if cell.isOtherMonth { return .secondary.opacity(0.35) }
+            if lunar.isFestival { return .orange }
+            if lunar.isSolarTerm { return .blue }
+            return .secondary
+        }()
+
         return Button {
             data.selectDate(cell.iso)
         } label: {
@@ -640,27 +648,23 @@ private struct CalendarPopoverView: View {
                             Circle().fill(isToday ? Color.accentColor : Color.clear)
                         )
 
-                    if !lunar.label.isEmpty {
-                        Text(lunar.label)
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundColor(cell.isOtherMonth ? .secondary.opacity(0.35) : .accentColor)
-                            .lineLimit(1)
-                            .frame(height: 10)
-                    } else if !eventDots.isEmpty {
-                        HStack(spacing: 2) {
-                            ForEach(0..<eventDots.count, id: \.self) { idx in
-                                Circle()
-                                    .fill(Color(nsColor: eventDots[idx]))
-                                    .frame(width: 4, height: 4)
-                            }
-                        }
+                    Text(lunarText)
+                        .font(.system(size: 8.5, weight: (lunar.isFestival || lunar.isSolarTerm) ? .medium : .regular))
+                        .foregroundColor(lunarColor)
+                        .lineLimit(1)
                         .frame(height: 10)
-                    } else {
-                        Color.clear.frame(height: 10)
+
+                    HStack(spacing: 2) {
+                        ForEach(0..<eventDots.count, id: \.self) { idx in
+                            Circle()
+                                .fill(Color(nsColor: eventDots[idx]))
+                                .frame(width: 3.5, height: 3.5)
+                        }
                     }
+                    .frame(height: 4)
                 }
                 .frame(maxWidth: .infinity)
-                .frame(height: 36)
+                .frame(height: 40)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(isSelected && !isToday ? Color.accentColor.opacity(0.16) : Color.clear)
